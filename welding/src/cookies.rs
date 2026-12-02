@@ -10,8 +10,8 @@
 //! time through a visitor, and writes report completion on a callback. So the
 //! host-facing shape is request-then-event rather than a blocking getter.
 //!
-//! A blocking getter is not merely unidiomatic here, it deadlocks. On Linux and
-//! macOS the host thread *is* CEF's UI thread, so waiting on it stops the loop
+//! A blocking getter is not merely unidiomatic here, it deadlocks. The host
+//! thread *is* CEF's UI thread, so waiting on it stops the loop
 //! that would deliver the answer. `scrying` settled on request/poll for the
 //! same reason.
 

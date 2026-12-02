@@ -91,16 +91,10 @@ pub fn build_dmabuf_capable_device(
 }
 
 /// Can the host import a buffer whose modifier CEF left implicit?
-#[cfg(feature = "wgpu-30")]
 fn host_can_import_implicit_modifier(device: &wgpu::Device) -> bool {
     device
         .features()
         .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-}
-
-#[cfg(not(feature = "wgpu-30"))]
-fn host_can_import_implicit_modifier(_device: &wgpu::Device) -> bool {
-    false
 }
 
 /// The Linux half of [`WgpuTextureImporter::import`] for
@@ -137,7 +131,7 @@ pub(super) fn import_vulkan(
                 "CEF supplied DRM_FORMAT_MOD_INVALID (implicit modifier). Importing it needs \
                  VK_EXT_image_drm_format_modifier and \
                  Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF. This host device lacks that \
-                 capability, and wgpu 28/29 cannot register the resulting foreign image state."
+                 capability."
                     .into(),
             ));
         }

@@ -47,10 +47,7 @@ pub struct FrameMetadata {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum OwnedNativeFrameKind {
-    Dx12SharedTexture,
     DmaBufImage,
-    MetalTexture,
-    IoSurface,
 }
 
 /// One move-owned producer frame.
@@ -105,14 +102,8 @@ impl fmt::Debug for OwnedNativeFrame {
 /// type exists.
 #[non_exhaustive]
 pub enum OwnedNativeImage {
-    #[cfg(target_os = "windows")]
-    Dx12SharedTexture(Dx12SharedTexture),
     #[cfg(target_os = "linux")]
     DmaBufImage(DmaBufImage),
-    #[cfg(target_vendor = "apple")]
-    MetalTexture(MetalTexture),
-    #[cfg(target_vendor = "apple")]
-    IoSurface(IoSurface),
 }
 
 impl OwnedNativeImage {
@@ -120,14 +111,8 @@ impl OwnedNativeImage {
         // Match the value: on targets with no native variants the value is
         // uninhabited, while a reference is still considered inhabited.
         match *self {
-            #[cfg(target_os = "windows")]
-            Self::Dx12SharedTexture(_) => OwnedNativeFrameKind::Dx12SharedTexture,
             #[cfg(target_os = "linux")]
             Self::DmaBufImage(_) => OwnedNativeFrameKind::DmaBufImage,
-            #[cfg(target_vendor = "apple")]
-            Self::MetalTexture(_) => OwnedNativeFrameKind::MetalTexture,
-            #[cfg(target_vendor = "apple")]
-            Self::IoSurface(_) => OwnedNativeFrameKind::IoSurface,
         }
     }
 }
@@ -135,24 +120,13 @@ impl OwnedNativeImage {
 /// Synchronization custody paired with an image.
 ///
 /// `None` means the producer and consumer have another documented ordering
-/// relationship, such as a shared queue. GL flush policy remains in `grafting`
-/// because it is not an owned native synchronization resource.
+/// relationship, such as a shared queue.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FrameSync {
     None,
-    #[cfg(target_os = "windows")]
-    Dx12Fence {
-        fence: Dx12SharedFence,
-        value: u64,
-    },
     #[cfg(target_os = "linux")]
     VulkanSemaphore(std::os::fd::OwnedFd),
-    #[cfg(target_vendor = "apple")]
-    MetalSharedEvent {
-        event: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
-        value: u64,
-    },
 }
 
 #[cfg(target_os = "linux")]
@@ -189,7 +163,7 @@ mod linux {
                 ),
                 Self::ZeroStride { plane } => {
                     write!(formatter, "DMABUF plane {plane} has a zero stride")
-                }
+                },
             }
         }
     }
@@ -282,126 +256,6 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::{DmaBufError, DmaBufImage, DmaBufPlane};
 
-#[cfg(target_os = "windows")]
-mod windows_frame {
-    use std::{
-        os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle},
-        sync::{
-            Arc,
-            atomic::{AtomicU64, Ordering},
-        },
-    };
-
-    static NEXT_ALLOCATION_KEY: AtomicU64 = AtomicU64::new(1);
-    static NEXT_FENCE_KEY: AtomicU64 = AtomicU64::new(1);
-
-    #[derive(Clone, Debug)]
-    pub struct Dx12SharedResource {
-        handle: Arc<OwnedHandle>,
-        allocation_key: u64,
-    }
-
-    impl Dx12SharedResource {
-        pub fn from_owned_handle(handle: OwnedHandle) -> Self {
-            Self {
-                handle: Arc::new(handle),
-                allocation_key: NEXT_ALLOCATION_KEY.fetch_add(1, Ordering::Relaxed),
-            }
-        }
-        pub fn allocation_key(&self) -> u64 {
-            self.allocation_key
-        }
-        pub fn as_handle(&self) -> BorrowedHandle<'_> {
-            self.handle.as_handle()
-        }
-    }
-
-    #[derive(Debug)]
-    pub struct Dx12SharedTexture {
-        resource: Dx12SharedResource,
-    }
-
-    impl Dx12SharedTexture {
-        pub fn new(resource: Dx12SharedResource) -> Self {
-            Self { resource }
-        }
-        pub fn allocation_key(&self) -> u64 {
-            self.resource.allocation_key()
-        }
-        pub fn resource(&self) -> &Dx12SharedResource {
-            &self.resource
-        }
-        pub fn into_resource(self) -> Dx12SharedResource {
-            self.resource
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct Dx12SharedFence {
-        handle: Arc<OwnedHandle>,
-        fence_key: u64,
-    }
-
-    impl Dx12SharedFence {
-        pub fn from_owned_handle(handle: OwnedHandle) -> Self {
-            Self {
-                handle: Arc::new(handle),
-                fence_key: NEXT_FENCE_KEY.fetch_add(1, Ordering::Relaxed),
-            }
-        }
-        pub fn fence_key(&self) -> u64 {
-            self.fence_key
-        }
-        pub fn as_handle(&self) -> BorrowedHandle<'_> {
-            self.handle.as_handle()
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub use windows_frame::{Dx12SharedFence, Dx12SharedResource, Dx12SharedTexture};
-
-#[cfg(target_vendor = "apple")]
-mod apple {
-    use objc2::{rc::Retained, runtime::ProtocolObject};
-    use objc2_core_foundation::CFRetained;
-    use objc2_io_surface::IOSurfaceRef;
-    use objc2_metal::MTLTexture;
-
-    pub struct MetalTexture {
-        texture: Retained<ProtocolObject<dyn MTLTexture>>,
-    }
-    impl MetalTexture {
-        pub fn new(texture: Retained<ProtocolObject<dyn MTLTexture>>) -> Self {
-            Self { texture }
-        }
-        pub fn texture(&self) -> &ProtocolObject<dyn MTLTexture> {
-            &self.texture
-        }
-        pub fn into_retained(self) -> Retained<ProtocolObject<dyn MTLTexture>> {
-            self.texture
-        }
-    }
-
-    pub struct IoSurface {
-        surface: CFRetained<IOSurfaceRef>,
-    }
-    impl IoSurface {
-        pub fn new(surface: CFRetained<IOSurfaceRef>) -> Self {
-            Self { surface }
-        }
-        pub fn surface(&self) -> &IOSurfaceRef {
-            &self.surface
-        }
-        pub fn into_retained(self) -> CFRetained<IOSurfaceRef> {
-            self.surface
-        }
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-pub use apple::{IoSurface, MetalTexture};
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,24 +274,6 @@ mod tests {
         };
         assert_eq!(metadata, metadata);
         assert_eq!(metadata.size.width, 960);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn dx12_custody_clones_one_allocation_identity() {
-        use std::os::windows::io::{FromRawHandle, OwnedHandle};
-
-        let raw = unsafe {
-            windows::Win32::System::Threading::CreateEventW(None, true, false, None)
-                .expect("create test handle")
-        };
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw.0) };
-        let resource = Dx12SharedResource::from_owned_handle(owned);
-        let clone = resource.clone();
-        assert_eq!(resource.allocation_key(), clone.allocation_key());
-
-        let texture = Dx12SharedTexture::new(clone);
-        assert_eq!(texture.allocation_key(), resource.allocation_key());
     }
 
     #[cfg(target_os = "linux")]

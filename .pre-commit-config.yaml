@@ -20,7 +20,7 @@ repos:
       # deny.toml's other bans (Eidetic's convergence plan P1, D14).
       - id: convergence
         name: convergence
-        entry: house convergence --rows wgpu-28,wgpu-29,wgpu-30
+        entry: house convergence
         language: system
         pass_filenames: false
         always_run: true

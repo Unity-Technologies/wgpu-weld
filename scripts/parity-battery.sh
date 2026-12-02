@@ -5,15 +5,6 @@
 # Usage, from the repo root, with CEF_PATH pointing at the CEF distribution:
 #
 #   RUN_CMD="cargo run -q -p demo-weld-linux" scripts/parity-battery.sh
-#   RUN_CMD="cargo run -q -p demo-weld-win"   scripts/parity-battery.sh
-#   RUN_CMD="./target/bundle/demo-weld-mac.app/Contents/MacOS/demo-weld-mac" \
-#     scripts/parity-battery.sh
-#
-# macOS must run the bundled executable: CEF loads its framework relative to
-# the .app, so `cargo run` cannot work there. Self-hosted macOS runners should
-# also set WELD_MAC_APP to that bundle. The battery then uses LaunchServices,
-# which places AppKit in the logged-in GUI session instead of the runner
-# worker's idle process context.
 #
 # Four verdicts, because two of them are easy to confuse:
 #
@@ -35,14 +26,7 @@ set -u
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Chromium wants a real file URL. Under Git Bash the repo path is /c/Users/...,
-# which Chromium resolves as relative and answers ERR_FILE_NOT_FOUND for, so
-# every probe case silently loads an error page and still imports frames.
-# cygpath -m gives C:/Users/... which is what the URL needs.
-case "$(uname -s)" in
-MINGW* | MSYS* | CYGWIN*) PROBES="file:///$(cygpath -m "$REPO")/testing" ;;
-*) PROBES="file://$REPO/testing" ;;
-esac
+PROBES="file://$REPO/testing"
 
 OUT="${WELD_BATTERY_OUT:-$REPO/target/battery}"
 
@@ -65,12 +49,10 @@ SKIP_CASES="${WELD_SKIP_CASES:-}"
 : "${CEF_PATH:?set CEF_PATH to the CEF binary distribution}"
 export CEF_PATH
 
-# The demos do not agree on how they report. demo-weld-win uses eprintln!
-# throughout, so it talks with no configuration; demo-weld-linux and
-# demo-weld-mac put frame imports and navigation events behind `log`, which
-# emits nothing at all unless RUST_LOG is set. Without this the battery sees
-# only the eprintln! half on those two platforms and reports every title and
-# frame receipt as missing, which reads exactly like a broken capability.
+# The demo puts frame imports and navigation events behind `log`, which emits
+# nothing at all unless RUST_LOG is set. Without this the battery sees no title
+# or frame receipts and reports each as missing, which reads exactly like a
+# broken capability.
 export RUST_LOG="${RUST_LOG:-info}"
 
 mkdir -p "$OUT"
@@ -113,55 +95,15 @@ run_case() {
   profile_env=()
   if [ -n "${WELD_CACHE_ROOT:-}" ]; then
     process_root="$WELD_CACHE_ROOT"
-    case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*) process_root="$(cygpath -w "$WELD_CACHE_ROOT")" ;;
-    esac
     case_profile="$process_root/$name"
     profile_env=("WELD_CACHE_ROOT=$process_root" "WELD_PROFILE=$case_profile")
   elif [ -n "${WELD_PROFILE:-}" ]; then
     process_profile="$WELD_PROFILE"
-    case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*) process_profile="$(cygpath -w "$WELD_PROFILE")" ;;
-    esac
     profile_env=("WELD_PROFILE=$process_profile")
   fi
 
-  if [ -n "${WELD_MAC_APP:-}" ]; then
-    : >"$log"
-    launch_env=()
-    # LaunchServices does not inherit a shell's full environment. Forward the
-    # exported demo configuration, then add this case's overrides explicitly.
-    for key in $(compgen -e); do
-      case "$key" in
-      WELD_* | WGPU_* | CEF_PATH | RUST_LOG)
-        launch_env+=("$key=${!key}")
-        ;;
-      esac
-    done
-    for assignment in "$@" "${profile_env[@]}" "WELD_TIMEOUT_SECS=$CASE_SECS"; do
-      launch_env+=("$assignment")
-    done
-    bash "$REPO/scripts/run-weld-mac.sh" \
-      "$WELD_MAC_APP" "$log" "$log" "$((CASE_SECS + 10))" \
-      "${launch_env[@]}"
-    code=$?
-    # LaunchServices can finish one app instance while CEF helper processes are
-    # still retiring. Intel macOS has then admitted the next process but left
-    # it before browser creation for the whole case window. A clean run with no
-    # browser-start receipt is a launcher failure, not a capability verdict, so
-    # retry that exact condition once. A second miss still fails below.
-    if [ "$code" -eq 0 ] && ! grep -q 'creating CEF browser' "$log" 2>/dev/null; then
-      printf '  %-11s RETRY LaunchServices did not reach CEF browser creation\n' "$name"
-      sleep "${WELD_MAC_RETRY_SETTLE_SECS:-2}"
-      bash "$REPO/scripts/run-weld-mac.sh" \
-        "$WELD_MAC_APP" "$log" "$log" "$((CASE_SECS + 10))" \
-        "${launch_env[@]}"
-      code=$?
-    fi
-  else
-    env "$@" "${profile_env[@]}" WELD_TIMEOUT_SECS="$CASE_SECS" $RUN_CMD >"$log" 2>&1
-    code=$?
-  fi
+  env "$@" "${profile_env[@]}" WELD_TIMEOUT_SECS="$CASE_SECS" $RUN_CMD >"$log" 2>&1
+  code=$?
 
   # A case whose page never loaded still imports frames, of the error page,
   # and would otherwise read as a pass.
@@ -202,7 +144,7 @@ run_case() {
   fi
 
   # Match the whole line after "failed", not a restricted character class: the
-  # macOS DevTools refusal reads `open_devtools() failed: ...`, and parentheses
+  # DevTools refusal reads `open_devtools() failed: ...`, and parentheses
   # are enough to slip past a tighter pattern and report a refusal as a pass.
   # Focus is deferred until the first imported frame, so a move_focus failure
   # is now actionable and belongs in the verdict like every other host call.

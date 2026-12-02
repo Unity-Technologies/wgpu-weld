@@ -9,7 +9,7 @@
 //!
 //! CEF asks `OnBeforeDownload` where to put the file and will cancel the
 //! download unless the callback is answered *during* the call. There is no time
-//! to ask the host and wait for a reply — on Linux and macOS the host thread is
+//! to ask the host and wait for a reply — the host thread is
 //! CEF's UI thread, so waiting would stop the loop carrying the answer, the
 //! same reason cookies are request-then-poll. So the destination is policy,
 //! set once on `CefSurfaceConfig::download_dir`, and the host steers afterwards
@@ -68,7 +68,7 @@ impl Downloads {
     /// configured directory as `.bashrc` / `evil.dll` rather than escaping it.
     pub(crate) fn destination_for(&self, suggested_name: &str) -> Option<PathBuf> {
         let dir = self.inner.lock().unwrap().dir.clone()?;
-        Some(native_path(dir.join(safe_file_name(suggested_name))))
+        Some(dir.join(safe_file_name(suggested_name)))
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -141,32 +141,6 @@ fn safe_file_name(name: &str) -> String {
     } else {
         candidate.to_owned()
     }
-}
-
-/// Give CEF the platform's own separators.
-///
-/// CEF on Windows **silently discards** a download whose destination contains
-/// forward slashes. `on_before_download` is answered, the transfer runs to
-/// completion and reports every byte, and then nothing is written: no file, no
-/// `.crdownload` partial, `is_complete` never true and `full_path` empty for
-/// the life of the item. There is no error anywhere to notice.
-///
-/// A host is well within its rights to hand over `C:/downloads`, and one under
-/// Git Bash or any POSIX-shaped config will. Normalising here costs nothing and
-/// removes a failure mode whose only symptom is a file that never appears.
-#[cfg(windows)]
-fn native_path(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if s.contains('/') {
-        PathBuf::from(s.replace('/', "\\"))
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn native_path(path: PathBuf) -> PathBuf {
-    path
 }
 
 #[cfg(test)]

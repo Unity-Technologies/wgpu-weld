@@ -255,15 +255,9 @@ pub fn import_dmabuf(
     frame: VulkanDmaBufImport,
     host: &HostWgpuContext,
 ) -> Result<wgpu::Texture, InteropError> {
-    import_inner(
-        frame,
-        host,
-        #[cfg(feature = "wgpu-30")]
-        None,
-    )
+    import_inner(frame, host, None)
 }
 
-#[cfg(feature = "wgpu-30")]
 pub(crate) fn import_tracked(
     frame: VulkanDmaBufImport,
     host: &HostWgpuContext,
@@ -275,7 +269,7 @@ pub(crate) fn import_tracked(
 fn import_inner(
     frame: VulkanDmaBufImport,
     host: &HostWgpuContext,
-    #[cfg(feature = "wgpu-30")] tracking: Option<&mut super::vulkan_surface::ImportTracking>,
+    tracking: Option<&mut super::vulkan_surface::ImportTracking>,
 ) -> Result<wgpu::Texture, InteropError> {
     let mut plane_fds = PlaneFdGuard::new(frame.buffers);
 
@@ -301,15 +295,6 @@ fn import_inner(
         return Err(InteropError::InvalidFrame("DMABUF dimensions are zero"));
     }
     validate_plane_layout(&plane_fds.0, &frame.planes)?;
-
-    #[cfg(not(feature = "wgpu-30"))]
-    if frame.queue_ownership == VulkanDmaBufQueueOwnership::Foreign {
-        return Err(InteropError::Vulkan(
-            "foreign-queue DMABUF import requires wgpu 30 so the established \
-             RESOURCE state can be registered at the HAL boundary"
-                .into(),
-        ));
-    }
 
     let vk_format = map_drm_format(frame.drm_format, frame.format)?;
     let width = frame.size.width;
@@ -357,16 +342,9 @@ fn import_inner(
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
             .usage({
                 let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
-                #[cfg(feature = "wgpu-30")]
-                {
-                    if tracking.is_some() {
-                        usage | vk::ImageUsageFlags::TRANSFER_DST
-                    } else {
-                        usage
-                    }
-                }
-                #[cfg(not(feature = "wgpu-30"))]
-                {
+                if tracking.is_some() {
+                    usage | vk::ImageUsageFlags::TRANSFER_DST
+                } else {
                     usage
                 }
             })
@@ -419,7 +397,6 @@ fn import_inner(
             view_formats: Vec::new(),
         };
         let vk_device_for_drop = vk_device.clone();
-        #[cfg(feature = "wgpu-30")]
         let drop_callback: wgpu_hal::DropCallback = if let Some(tracking) = tracking {
             let storage =
                 super::vulkan_surface::Storage::new(host, vk_device.clone(), vulkan_image, memory);
@@ -436,11 +413,6 @@ fn import_inner(
                 vk_device_for_drop.free_memory(memory, None);
             })
         };
-        #[cfg(not(feature = "wgpu-30"))]
-        let drop_callback: wgpu_hal::DropCallback = Box::new(move || {
-            vk_device_for_drop.destroy_image(vulkan_image, None);
-            vk_device_for_drop.free_memory(memory, None);
-        });
         let hal_texture = hal_device.texture_from_raw(
             vulkan_image,
             &hal_descriptor,
@@ -448,25 +420,25 @@ fn import_inner(
             wgpu_hal::vulkan::TextureMemory::External,
         );
 
-        crate::wgpu_compat::create_texture_from_hal::<wgpu_hal::api::Vulkan>(
-            &host.device,
-            hal_texture,
-            &wgpu::TextureDescriptor {
-                label: Some("grafting-dmabuf-import"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
+        host.device
+            .create_texture_from_hal::<wgpu_hal::api::Vulkan>(
+                hal_texture,
+                &wgpu::TextureDescriptor {
+                    label: Some("grafting-dmabuf-import"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    format: frame.format,
+                    dimension: wgpu::TextureDimension::D2,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
                 },
-                format: frame.format,
-                dimension: wgpu::TextureDimension::D2,
-                mip_level_count: 1,
-                sample_count: 1,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-            initial_state,
-        )
+                initial_state,
+            )
     };
     if let Some((device, queue_family)) = acquisition {
         let mut encoder = host
@@ -697,7 +669,6 @@ pub fn create_dmabuf_host_context(
         }
     });
 
-    #[cfg(any(feature = "wgpu-29", feature = "wgpu-30"))]
     let open = unsafe {
         hal_adapter
             .open_with_callback(
@@ -706,12 +677,6 @@ pub fn create_dmabuf_host_context(
                 &desc.memory_hints,
                 Some(callback),
             )
-            .map_err(|err| InteropError::Vulkan(format!("open_with_callback: {err}")))?
-    };
-    #[cfg(not(any(feature = "wgpu-29", feature = "wgpu-30")))]
-    let open = unsafe {
-        hal_adapter
-            .open_with_callback(desc.required_features, &desc.memory_hints, Some(callback))
             .map_err(|err| InteropError::Vulkan(format!("open_with_callback: {err}")))?
     };
     drop(hal_adapter);

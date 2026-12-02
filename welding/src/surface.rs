@@ -204,7 +204,8 @@ pub struct CefSurfaceCapabilities {
     pub profile_isolation: BrowserFeatureStatus,
 }
 
-pub(crate) const CEF_OSR_DEVTOOLS_REASON: &str = "DevTools windows are disabled for windowless CEF: CEF 151 crashes Windows/Linux; macOS remains refused after its CEF 148 crash";
+pub(crate) const CEF_OSR_DEVTOOLS_REASON: &str =
+    "DevTools windows are disabled for windowless CEF: CEF 151 crashes on Linux";
 
 impl CefSurfaceCapabilities {
     /// Probe capabilities for the current platform.
@@ -219,11 +220,7 @@ impl CefSurfaceCapabilities {
         // constructors instead of reporting platform capabilities for code
         // that is not compiled in.
         let runtime_feature_enabled = cfg!(feature = "cef-runtime");
-        let supported_platform = cfg!(any(
-            target_os = "windows",
-            target_os = "linux",
-            target_os = "macos"
-        ));
+        let supported_platform = cfg!(target_os = "linux");
         let accelerated_paint_available = runtime_feature_enabled && supported_platform;
         let cpu_paint_available =
             runtime_feature_enabled && supported_platform && cfg!(feature = "cpu-paint-fallback");
@@ -274,8 +271,7 @@ impl CefSurfaceCapabilities {
             };
         }
 
-        // Windows, Linux and macOS have each been verified end to end against
-        // a real CEF build (see the accelerated-OSR plan's phase table). The
+        // Linux has been verified end to end against a real CEF build. The
         // remaining honesty gap is the one the doc comment describes: whether
         // *this* CEF distribution was built with GPU support can only be
         // confirmed once `OnAcceleratedPaint` actually fires.
@@ -305,9 +301,7 @@ impl CefSurfaceCapabilities {
             // with and without CEF_RUNTIME_STYLE_ALLOY, while other methods on
             // that same handler fire normally. Proxy authentication is
             // untested.
-            // Both CEF permission callbacks are registered and answerable;
-            // a page's own geolocation success callback has been seen to fire
-            // after grant_permission on Windows.
+            // Both CEF permission callbacks are registered and answerable.
             permission_requests: BrowserFeatureStatus::Supported,
             // CDP passes through in both directions, opt-in via
             // CefSurfaceConfig::devtools_protocol. Browser.getVersion returns a
@@ -331,13 +325,9 @@ impl CefSurfaceCapabilities {
             // details to draw its own.
             context_menus: BrowserFeatureStatus::Supported,
             console_messages: BrowserFeatureStatus::Supported,
-            // Windows and macOS have a Chromium-owned native print dialog.
-            // Linux CEF instead requires the embedder to implement a complete
+            // Linux CEF requires the embedder to implement a complete
             // CefPrintHandler, including a system printer UI and spooler.
             // welding does not silently substitute `lp` or choose a printer.
-            #[cfg(not(target_os = "linux"))]
-            printer: BrowserFeatureStatus::Supported,
-            #[cfg(target_os = "linux")]
             printer: BrowserFeatureStatus::Unsupported(
                 "Linux CEF requires an embedder-owned print handler and printer UI",
             ),
@@ -405,11 +395,7 @@ mod capability_tests {
             return;
         }
 
-        if !cfg!(any(
-            target_os = "windows",
-            target_os = "linux",
-            target_os = "macos"
-        )) {
+        if !cfg!(target_os = "linux") {
             assert_eq!(caps.preferred_mode, CefSurfaceMode::Unsupported);
             assert!(!caps.accelerated_paint_available);
             assert!(!caps.cpu_paint_available);
@@ -446,9 +432,6 @@ mod capability_tests {
         // Not wired. These carry a reason string rather than a bare status so
         // a host can report *why* to its own user.
         assert_eq!(caps.context_menus, BrowserFeatureStatus::Supported);
-        #[cfg(not(target_os = "linux"))]
-        assert_eq!(caps.printer, BrowserFeatureStatus::Supported);
-        #[cfg(target_os = "linux")]
         assert!(matches!(caps.printer, BrowserFeatureStatus::Unsupported(_)));
         assert_eq!(caps.drag_drop, BrowserFeatureStatus::Supported);
         assert_eq!(caps.touch, BrowserFeatureStatus::Supported);
@@ -648,7 +631,7 @@ pub struct CefSurfaceConfig {
     ///
     /// This is policy rather than a per-download question because CEF asks
     /// where to put the file inside a callback it will cancel the download
-    /// without an answer to, and on Linux and macOS the thread it asks on is
+    /// without an answer to, and the thread it asks on is
     /// the one that would have to carry the host's reply. The host still
     /// steers each transfer afterwards with
     /// [`CefSurfaceProducer::cancel_download`] and friends.
@@ -706,11 +689,8 @@ impl CefSurfaceConfig {
 
 /// The main abstraction for a weld-managed CEF browser surface.
 ///
-/// Platform implementations — [`crate::windows_cef::WindowsCefProducer`],
-/// [`crate::macos_cef::MacosCefProducer`], [`crate::linux_cef::LinuxCefProducer`]
-/// — all implement this trait.
-///
-/// For single-platform code, use the [`crate::PlatformCefProducer`] alias.
+/// [`crate::linux_cef::LinuxCefProducer`] implements this trait; the
+/// [`crate::PlatformCefProducer`] alias names it.
 pub trait CefSurfaceProducer {
     fn surface_mode(&self) -> CefSurfaceMode;
 
@@ -959,9 +939,8 @@ pub trait CefSurfaceProducer {
     /// holding a factor converts with `factor.ln() / 1.2_f64.ln()`.
     ///
     /// Unlike [`Self::zoom`], which walks Chromium's preset ladder, any level
-    /// is accepted. Works everywhere: CEF applies the change immediately when
-    /// called on its own UI thread and asynchronously otherwise, which is the
-    /// Windows case.
+    /// is accepted. CEF applies the change immediately when
+    /// called on its own UI thread and asynchronously otherwise.
     fn set_zoom_level(&mut self, _level: f64) -> Result<(), WeldError> {
         Err(WeldError::PlatformUnsupported(
             "zoom is not wired for this producer",
@@ -971,11 +950,10 @@ pub trait CefSurfaceProducer {
     /// The current zoom level. 0.0 is the default and each notch steps
     /// Chromium's ladder — two steps in is 125%, not 120%.
     ///
-    /// **Only meaningful where the host thread is CEF's UI thread**, which is
-    /// Linux and macOS here. CEF documents `GetZoomLevel` as UI-thread-only,
-    /// and Windows runs CEF's UI thread separately, so this reads 0.0 there
-    /// however the page is actually zoomed. [`Self::zoom`] itself works
-    /// everywhere; CEF applies it asynchronously when called off-thread.
+    /// **Only meaningful where the host thread is CEF's UI thread.** CEF
+    /// documents `GetZoomLevel` as UI-thread-only, so this reads 0.0 off that
+    /// thread however the page is actually zoomed. [`Self::zoom`] itself works
+    /// anywhere; CEF applies it asynchronously when called off-thread.
     fn zoom_level(&self) -> f64 {
         0.0
     }
@@ -1140,8 +1118,8 @@ pub trait CefSurfaceProducer {
     /// Start reading cookies. `url` of `None` reads the whole store.
     ///
     /// The answer arrives later through [`poll_web_event`](Self::poll_web_event);
-    /// CEF delivers cookies through a visitor, one at a time, and on Linux and
-    /// macOS the calling thread is CEF's own UI thread, so a blocking getter
+    /// CEF delivers cookies through a visitor, one at a time, and the
+    /// calling thread is CEF's own UI thread, so a blocking getter
     /// would wait on the loop that produces the answer.
     fn request_cookies(&mut self, _id: WebRequestId, _url: Option<&str>) -> Result<(), WeldError> {
         Err(WeldError::BrowserOp(

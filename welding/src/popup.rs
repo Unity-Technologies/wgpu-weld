@@ -8,13 +8,9 @@
 //!
 //! CEF reports popup geometry and visibility through two render-handler
 //! callbacks (`OnPopupSize`, `OnPopupShow`) that arrive independently of the
-//! paint callback, and on the CEF UI thread rather than the host's. All three
-//! platform producers need the same small piece of shared state, so it lives
-//! here rather than three times over.
-//!
-//! The per-platform *frame* slot stays per-platform: Windows imports the popup
-//! texture inside the paint callback, while macOS and Linux carry a native
-//! frame across to `acquire_popup`.
+//! paint callback, and on the CEF UI thread rather than the host's. The producer
+//! needs this small piece of shared state kept apart from its frame slot. The
+//! popup's native frame is carried across to `acquire_popup`.
 
 use std::sync::{
     Mutex,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-#![cfg(all(target_os = "linux", feature = "wgpu-30"))]
+#![cfg(target_os = "linux")]
 use grafting::wgpu;
 use grafting::{
     FrameSize, HostWgpuContext,

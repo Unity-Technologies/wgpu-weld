@@ -18,7 +18,7 @@ pub enum SyncMechanism {
     /// the most common mechanism for GL→wgpu interop and the default used by
     /// [`ImplicitOnlySynchronizer`].
     ImplicitGlFlush,
-    /// An explicit Vulkan/Metal external semaphore is signalled by the
+    /// An explicit Vulkan external semaphore is signalled by the
     /// producer. Not yet handled by any built-in synchronizer.
     ExplicitExternalSemaphore,
     /// An explicit CPU-side fence is used. Not yet handled by any built-in
@@ -78,7 +78,7 @@ impl InteropSynchronizer for NoopSynchronizer {
 ///
 /// This is the default synchronizer used by
 /// [`WgpuTextureImporter::new`](crate::WgpuTextureImporter::new). It is
-/// correct for the GL→Vulkan/Metal paths implemented in this crate, which rely
+/// correct for the GL→Vulkan paths implemented in this crate, which rely
 /// on `glFlush()` having been called by the producer before the frame is
 /// handed over.
 #[derive(Default)]

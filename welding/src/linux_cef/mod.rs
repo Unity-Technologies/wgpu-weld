@@ -871,7 +871,7 @@ impl CefSurfaceProducer for LinuxCefProducer {
     }
 
     fn print(&mut self) -> Result<(), WeldError> {
-        // Unlike Windows and macOS, CEF on Linux has no built-in print UI.
+        // CEF on Linux has no built-in print UI.
         // Calling BrowserHost::Print without a CefPrintHandler simply claims a
         // capability it cannot carry through to an actual system printer.
         Err(WeldError::PlatformUnsupported(
@@ -894,8 +894,7 @@ impl CefSurfaceProducer for LinuxCefProducer {
             let method: cef::CefString = "Page.captureScreenshot".into();
             // `None` is meaningful: Page.captureScreenshot defaults to PNG.
             // Ignore the immediate return: CEF documents it as meaningful only
-            // on the UI thread, and Windows intentionally runs that thread
-            // separately. The observer callback is the actual receipt.
+            // on the UI thread. The observer callback is the actual receipt.
             let _ = host.execute_dev_tools_method(id.cef_message_id(), Some(&method), None);
             return Ok(id);
         }

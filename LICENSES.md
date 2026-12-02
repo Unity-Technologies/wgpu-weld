@@ -14,9 +14,9 @@ license — a file gets Exhibit A only if Mark wrote it.
 
 ## What this repository is made of
 
-**None of it is retained: 0 of 80 tracked files, 0 of 48 tracked source
-files.** wgpu-weld vendors nothing and derives from nothing. All four crates —
-`welding` and the three `demo-weld-*` members — are Mark's, and every manifest
+**None of it is retained: 0 of 78 tracked files, 0 of 37 tracked source
+files.** wgpu-weld vendors nothing and derives from nothing. All the crates —
+`welding`, `grafting`, `grafting-frame` and `demo-weld-linux` — are Mark's, and every manifest
 already says `MPL-2.0` or inherits it from the workspace. The provenance grep
 for `Copyright`, `Licensed under`, `Permission is hereby granted`,
 `Apache License` and `SPDX-License-Identifier` finds nothing in any source

@@ -602,8 +602,8 @@ cef::wrap_display_handler! {
         ) -> ::std::os::raw::c_int {
             push_navigation(&self.inner.events,
                 crate::surface::NavigationEvent::ConsoleMessage {
-                    // cef_log_severity_t is repr(u32) here and repr(i32) on
-                    // Windows, so go through the reference rather than From.
+                    // cef_log_severity_t is repr(u32), so go through the
+                    // reference rather than From.
                     level: *level.as_ref() as i32,
                     message: message.map(|m| m.to_string()).unwrap_or_default(),
                     source: source.map(|s| s.to_string()).unwrap_or_default(),

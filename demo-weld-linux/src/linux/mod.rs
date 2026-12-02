@@ -4,18 +4,67 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 // SPDX-License-Identifier: MPL-2.0
 
-//! Windows demo: CEF accelerated OSR → wgpu surface via `welding`.
+//! Linux demo: CEF accelerated OSR → wgpu surface via `welding` (DMABUF → Vulkan).
 //!
 //! # Running
 //!
 //! ```text
-//! set CEF_PATH=C:\path\to\cef_binary_156.x_windows64
-//! cargo run -p demo-weld-win
+//! export CEF_PATH=/path/to/cef_binary_156.x_linux64
+//! export LD_LIBRARY_PATH=$CEF_PATH:$LD_LIBRARY_PATH
+//! cargo run -p demo-weld-linux
 //! ```
 //!
-//! `WELD_PIXEL_FIXTURE=1 WELD_EXIT_AFTER_FRAMES=2` loads an embedded
-//! dodger-blue page, checks a centered 64x64 pixel sample, and exits with a
-//! failing status if the DX12 shared texture carries the wrong bytes.
+//! Validated against Intel/Mesa + Vulkan + X11, and since 2026-08-16 against
+//! **AMD Renoir / RADV** (Mesa 26.1.5) on the wgpu-30 row. NVIDIA proprietary
+//! and Wayland are not currently supported by the CEF Linux DMABUF path.
+//!
+//! AMD needs wgpu 30. CEF supplies `DRM_FORMAT_MOD_INVALID` there rather than
+//! an explicit modifier, and importing that needs
+//! `VK_EXT_image_drm_format_modifier`, which wgpu only enables from 30 on and
+//! surfaces as `VULKAN_EXTERNAL_MEMORY_DMA_BUF`. This demo requests that
+//! feature when the adapter has it and creates the unified device through
+//! Graft's extension-aware helper; welding then imports the buffer as
+//! `DRM_FORMAT_MOD_LINEAR`.
+//!
+//! # Deterministic pixel validation
+//!
+//! `WELD_PIXEL_FIXTURE=1` loads an embedded, animated dodger-blue page. With
+//! `WELD_EXIT_AFTER_FRAMES`, the demo reads a centered 64x64 block back and
+//! requires every pixel to match within a small color tolerance. A mismatch
+//! makes the process fail. `WELD_TEXTURE_DUMP=<path.ppm>` still writes the
+//! whole imported texture for diagnosis:
+//!
+//! ```text
+//! WELD_TEXTURE_DUMP=/tmp/imported.ppm WELD_EXIT_AFTER_FRAMES=2 cargo run -p demo-weld-linux
+//! magick /tmp/imported.ppm /tmp/imported.png
+//! ```
+//!
+//! Ask for at least 2 frames. The first accelerated paint lands before the page
+//! does, so probing it reports a partial corner that looks exactly like a
+//! tiling bug: on example.com frame 1 gave 12160/16384 bytes non-zero starting
+//! with black, and frame 2 gave 16384/16384 starting with `[238,238,238,255]`,
+//! which is `#EEEEEE`, the real background.
+//!
+//! # When the window looks wrong but the texture is right
+//!
+//! `WELD_PRESENT_DUMP=<path.ppm>` copies the **swapchain** out just before
+//! presenting, once, after `WELD_PRESENT_DUMP_AFTER_SECS` (default 8). It
+//! needs `COPY_SRC` on the surface, which is requested only when the variable
+//! is set.
+//!
+//! Keep the three instruments distinct, because they answer different
+//! questions and confusing them wastes hours:
+//!
+//! | instrument | answers |
+//! | --- | --- |
+//! | `WELD_TEXTURE_DUMP` | what CEF handed over |
+//! | `WELD_PRESENT_DUMP` | what this application drew |
+//! | a screen capture | what the compositor chose to show |
+//!
+//! On a Wayland session the third is not measurable over SSH at all:
+//! `ffmpeg -f x11grab -i :0.0` returns black whatever is on screen, because
+//! Wayland surfaces are not in the X root window. Put a known-visible window
+//! up as a positive control before believing any such capture.
 
 use std::{
     sync::Arc,
@@ -32,13 +81,18 @@ use winit::{
 };
 
 use welding::{
-    CefRuntime, CefRuntimeConfig, CefSandboxMode, CefSurfaceConfig, CefSurfaceEvent,
-    CefSurfaceProducer, EventModifiers, FocusDirection, HostWgpuContext, ImportedTexture, KeyEvent,
-    KeyEventKind, MouseAction, MouseButton, MouseEvent, PopupSurface, WebRequestId,
-    windows_cef::{WindowsCefConfig, WindowsCefProducer},
+    CefRuntime, CefRuntimeConfig, CefSandboxMode, CefSurfaceConfig, CefSurfaceProducer,
+    EventModifiers, FocusDirection, HostWgpuContext, ImportedTexture, KeyEvent, KeyEventKind,
+    MouseAction, MouseButton, MouseEvent, PopupSurface,
+    linux_cef::{LinuxCefConfig, LinuxCefProducer},
 };
 
-use crate::{blit::build_blit_pipeline, keys::keycode_to_vk, probe, scripted};
+mod blit;
+mod keys;
+mod probe;
+mod scripted;
+
+use self::{blit::build_blit_pipeline, keys::keycode_to_vk};
 
 const PIXEL_FIXTURE_URL: &str = concat!(
     "data:text/html;base64,",
@@ -51,8 +105,7 @@ const PIXEL_TOLERANCE: u8 = 8;
 struct DemoApp {
     cef_runtime: Option<CefRuntime>,
     state: Option<DemoState>,
-    started_at: Instant,
-    timeout: Option<Duration>,
+    timeout_at: Option<Instant>,
     fixture_result: Option<bool>,
 }
 
@@ -61,31 +114,39 @@ struct DemoState {
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
     host_ctx: HostWgpuContext,
-    producer: WindowsCefProducer,
-    /// Where a crashed renderer is sent back to; see the recovery path below.
-    recover_url: String,
-    frames_imported: u32,
-    _cef_runtime: CefRuntime,
+    cef_runtime: CefRuntime,
+    producer: LinuxCefProducer,
     pipeline: wgpu::RenderPipeline,
     bg_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     frame: Option<ImportedTexture>,
+    frames_imported: u32,
+    /// Where a crashed renderer is sent back to.
+    recover_url: String,
+    battery_started: bool,
+    ticks: u32,
+    cdp_ticks: u32,
+    snapshot_requested: bool,
+    snapshot_path: Option<std::path::PathBuf>,
+    /// `WELD_PRESENT_DUMP=<path.ppm>`: copy the swapchain out just before
+    /// presenting it, once, after `present_dump_at`.
+    ///
+    /// This answers a question neither of the other instruments can. The
+    /// texture dump shows what CEF handed over, and a screen capture shows
+    /// what the compositor chose to show, which on Xwayland is a black root
+    /// window whatever is really on screen. This shows what the render pass
+    /// actually produced, and needs nobody's cooperation.
+    present_dump: Option<std::path::PathBuf>,
+    present_dump_at: Instant,
+    import_errors: u64,
+    scripted: scripted::ScriptedInput,
     /// Cached popup widget surface, held across frames because CEF only
     /// repaints it on change and dropped when `popup_rect` goes to `None`.
     popup: Option<PopupSurface>,
-    frames_drawn: u32,
-    cookies_requested: bool,
-    script_requested: bool,
-    snapshot_requested: bool,
-    snapshot_path: Option<std::path::PathBuf>,
-    scripted: scripted::ScriptedInput,
     cursor: (f32, f32),
     mods: EventModifiers,
-    /// Focus can arrive before CEF's asynchronous `on_after_created`.
-    /// Defer it until an imported browser frame proves the host exists.
     focus_pending: bool,
     focus_attempted: bool,
-    closing: bool,
 }
 
 impl DemoApp {
@@ -93,8 +154,7 @@ impl DemoApp {
         Self {
             cef_runtime: Some(cef_runtime),
             state: None,
-            started_at: Instant::now(),
-            timeout: exit_after_seconds(),
+            timeout_at: exit_after_seconds().map(|timeout| Instant::now() + timeout),
             fixture_result: None,
         }
     }
@@ -110,16 +170,21 @@ impl ApplicationHandler for DemoApp {
         let window = Arc::new(
             el.create_window(
                 WindowAttributes::default()
-                    .with_title("weld demo — CEF → wgpu (Dx12)")
+                    .with_title("welding demo — CEF → wgpu (Vulkan DMABUF)")
                     .with_inner_size(PhysicalSize::new(1280u32, 800u32)),
             )
             .expect("window creation failed"),
         );
 
         let (device, queue, surface, surface_config) = pollster::block_on(async {
-            let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-            instance_desc.backends = wgpu::Backends::DX12;
-            let instance = wgpu::Instance::new(instance_desc);
+            // Force the Vulkan backend: the DMABUF import path requires
+            // wgpu's Vulkan HAL. Mesa's Vulkan ICD covers Intel / AMD;
+            // NVIDIA's proprietary driver is known not to work with the
+            // CEF DMABUF path.
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
             let surface = instance.create_surface(window.clone()).unwrap();
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
@@ -130,18 +195,28 @@ impl ApplicationHandler for DemoApp {
                     apply_limit_buckets: false,
                 })
                 .await
-                .expect("no suitable wgpu adapter (need Dx12)");
-            let (device, queue) = adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("weld-demo"),
-                    required_features: wgpu::Features::empty(),
+                .expect("no suitable wgpu Vulkan adapter");
+            // Welding needs both the external-memory stack and
+            // VK_EXT_queue_family_foreign. Ask wgpu for the public feature,
+            // then let Graft construct the same unified device with its
+            // complete native extension set.
+            let dmabuf_import = adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+            log::info!(
+                "adapter DMA-BUF import feature: {}",
+                !dmabuf_import.is_empty()
+            );
+            let (device, queue) = welding::build_dmabuf_capable_device(
+                &adapter,
+                &wgpu::DeviceDescriptor {
+                    label: Some("welding-demo"),
+                    required_features: dmabuf_import,
                     required_limits: wgpu::Limits::default(),
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
                     memory_hints: wgpu::MemoryHints::default(),
                     trace: wgpu::Trace::Off,
-                })
-                .await
-                .expect("request_device failed");
+                },
+            )
+            .expect("DMA-BUF-capable device creation failed");
             let caps = surface.get_capabilities(&adapter);
             let fmt = caps
                 .formats
@@ -150,8 +225,23 @@ impl ApplicationHandler for DemoApp {
                 .find(|f| f.is_srgb())
                 .unwrap_or(caps.formats[0]);
             let sz = window.inner_size();
+            // WELD_PRESENT_DUMP needs to copy the swapchain image out, which
+            // needs COPY_SRC on it. Only ask when the dump is wanted, and only
+            // when the surface offers it, so the ordinary path configures
+            // exactly as it always did.
+            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            if std::env::var_os("WELD_PRESENT_DUMP").is_some() {
+                if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+                    usage |= wgpu::TextureUsages::COPY_SRC;
+                } else {
+                    log::error!(
+                        "WELD_PRESENT_DUMP set but this surface does not support COPY_SRC; \
+                         the dump will be skipped"
+                    );
+                }
+            }
             let cfg = wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage,
                 format: fmt,
                 width: sz.width.max(1),
                 height: sz.height.max(1),
@@ -167,6 +257,7 @@ impl ApplicationHandler for DemoApp {
         });
 
         let host_ctx = HostWgpuContext::new(device, queue);
+        log::info!("wgpu interop backend: {:?}", host_ctx.backend);
         let (pipeline, bg_layout, sampler) =
             build_blit_pipeline(&host_ctx.device, surface_config.format);
 
@@ -175,12 +266,17 @@ impl ApplicationHandler for DemoApp {
         // WELD_SCALE forces a scale factor regardless of the display, which is
         // how the HiDPI path gets exercised on a 1x screen.
         let scale = forced_scale().unwrap_or_else(|| window.scale_factor());
-        let initial_url = initial_url();
-        let producer = WindowsCefProducer::new(
+        log::info!(
+            "creating CEF browser ({}x{})",
+            win_size.width,
+            win_size.height
+        );
+        let url = initial_url();
+        let mut producer = LinuxCefProducer::new(
             &cef_runtime,
-            WindowsCefConfig {
+            LinuxCefConfig {
                 surface: CefSurfaceConfig {
-                    initial_url: initial_url.clone(),
+                    initial_url: url.clone(),
                     initial_size: win_size,
                     // Physical size plus the display scale: CEF lays out at
                     // size/scale CSS pixels and paints the full physical size.
@@ -189,9 +285,8 @@ impl ApplicationHandler for DemoApp {
                     // WELD_DOWNLOAD_DIR=path accepts downloads into that
                     // directory; unset refuses them, which is the default.
                     download_dir: std::env::var("WELD_DOWNLOAD_DIR").ok().map(Into::into),
-                    // WELD_PROFILE is an absolute persistent profile directory.
-                    // It must be inside WELD_CACHE_ROOT (or the documented
-                    // default below), because that is CEF's root cache path.
+                    // WELD_PROFILE must be an absolute subdirectory of
+                    // WELD_CACHE_ROOT, which CEF uses as the root cache.
                     user_data_dir: std::env::var_os("WELD_PROFILE").map(Into::into),
                     devtools_protocol: std::env::var("WELD_CDP").is_ok(),
                     // WELD_AUTH=user:pass answers auth challenges; unset
@@ -203,36 +298,54 @@ impl ApplicationHandler for DemoApp {
                     ..Default::default()
                 },
             },
-            &host_ctx,
         )
         .expect("failed to create CEF browser surface");
+        log::info!("CEF browser created");
+        // CEF starts a windowless browser in an unspecified visibility state;
+        // say it plainly.
+        if let Err(err) = producer.set_visible(true) {
+            log::warn!("initial set_visible failed: {err}");
+        }
 
         self.state = Some(DemoState {
             window,
             surface,
             surface_config,
             host_ctx,
-            _cef_runtime: cef_runtime,
+            cef_runtime,
             producer,
-            recover_url: initial_url,
-            frames_imported: 0,
+            recover_url: url,
             pipeline,
             bg_layout,
             sampler,
             frame: None,
-            popup: None,
-            frames_drawn: 0,
-            cookies_requested: false,
-            script_requested: false,
+            frames_imported: 0,
+            battery_started: false,
+            ticks: 0,
+            cdp_ticks: 0,
             snapshot_requested: false,
             snapshot_path: std::env::var_os("WELD_SNAPSHOT").map(Into::into),
+            present_dump: std::env::var_os("WELD_PRESENT_DUMP").map(Into::into),
+            // Default late enough to be well past the last paint of a static
+            // page, since the steady state is the interesting one.
+            present_dump_at: Instant::now()
+                + Duration::from_secs(
+                    std::env::var("WELD_PRESENT_DUMP_AFTER_SECS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(8),
+                ),
+            import_errors: 0,
             scripted: scripted::ScriptedInput::from_env(),
+            popup: None,
             cursor: (0.0, 0.0),
             mods: EventModifiers::default(),
             focus_pending: true,
             focus_attempted: false,
-            closing: false,
         });
+        // Xwayland does not guarantee an initial redraw for a window created
+        // from a non-interactive SSH session. Start the poll/render loop
+        // explicitly; subsequent redraws schedule themselves.
         self.state.as_ref().unwrap().window.request_redraw();
     }
 
@@ -248,16 +361,8 @@ impl ApplicationHandler for DemoApp {
         };
         match event {
             WindowEvent::CloseRequested => {
-                if !s.closing {
-                    eprintln!("weld demo: close requested");
-                    s.closing = true;
-                    if let Err(err) = s.producer.close() {
-                        eprintln!("weld demo: close failed: {err}");
-                        el.exit();
-                    } else {
-                        s.window.request_redraw();
-                    }
-                }
+                let _ = s.producer.close();
+                el.exit();
             },
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -277,9 +382,7 @@ impl ApplicationHandler for DemoApp {
                 s.surface_config.width = size.width.max(1);
                 s.surface_config.height = size.height.max(1);
                 s.surface.configure(&s.host_ctx.device, &s.surface_config);
-                if let Err(err) = s.producer.resize(size) {
-                    eprintln!("weld demo: resize failed: {err}");
-                }
+                let _ = s.producer.resize(size);
             },
 
             WindowEvent::Focused(true) => {
@@ -303,58 +406,55 @@ impl ApplicationHandler for DemoApp {
                 };
                 let vk = keycode_to_vk(kc);
                 if ke.state == ElementState::Pressed {
-                    // RawKeyDown first (non-printable nav/modifier keys rely on this)
-                    if let Err(err) = s.producer.send_keyboard_input(KeyEvent {
+                    let _ = s.producer.send_keyboard_input(KeyEvent {
                         kind: KeyEventKind::RawKeyDown,
                         windows_key_code: vk,
                         native_key_code: 0,
                         character: None,
                         modifiers: s.mods,
-                    }) {
-                        eprintln!("weld demo: send RawKeyDown failed: {err}");
-                    }
-                    // Char for printable text — winit's .text field includes Shift
-                    if let Some(ch) = ke.text.as_ref().and_then(|t| t.chars().next())
-                        && let Err(err) = s.producer.send_keyboard_input(KeyEvent {
+                    });
+                    if let Some(ch) = ke.text.as_ref().and_then(|t| t.chars().next()) {
+                        let _ = s.producer.send_keyboard_input(KeyEvent {
                             kind: KeyEventKind::Char,
                             windows_key_code: vk,
                             native_key_code: 0,
                             character: Some(ch),
                             modifiers: s.mods,
-                        })
-                    {
-                        eprintln!("weld demo: send Char failed: {err}");
+                        });
                     }
                 } else {
-                    if let Err(err) = s.producer.send_keyboard_input(KeyEvent {
+                    let _ = s.producer.send_keyboard_input(KeyEvent {
                         kind: KeyEventKind::KeyUp,
                         windows_key_code: vk,
                         native_key_code: 0,
                         character: None,
                         modifiers: s.mods,
-                    }) {
-                        eprintln!("weld demo: send KeyUp failed: {err}");
-                    }
+                    });
                 }
             },
 
             WindowEvent::CursorMoved { position, .. } => {
+                // Separates "winit never delivered it" from "CEF ignored it".
+                log::debug!(
+                    "winit CursorMoved {},{}",
+                    position.x as i32,
+                    position.y as i32
+                );
                 s.cursor = (position.x as f32, position.y as f32);
                 if s.frames_imported == 0 {
                     return;
                 }
-                if let Err(err) = s.producer.send_mouse_input(MouseEvent {
+                let _ = s.producer.send_mouse_input(MouseEvent {
                     x: position.x as i32,
                     y: position.y as i32,
                     button: MouseButton::Left,
                     action: MouseAction::Moved,
                     modifiers: s.mods,
-                }) {
-                    eprintln!("weld demo: mouse move failed: {err}");
-                }
+                });
             },
 
             WindowEvent::MouseInput { state, button, .. } => {
+                log::info!("winit MouseInput {state:?} {button:?} at {:?}", s.cursor);
                 let mb = match button {
                     WinitMouseButton::Left => MouseButton::Left,
                     WinitMouseButton::Right => MouseButton::Right,
@@ -378,14 +478,15 @@ impl ApplicationHandler for DemoApp {
                 if s.frames_imported == 0 {
                     return;
                 }
-                if let Err(err) = s.producer.send_mouse_input(MouseEvent {
+                match s.producer.send_mouse_input(MouseEvent {
                     x: s.cursor.0 as i32,
                     y: s.cursor.1 as i32,
                     button: mb,
                     action,
                     modifiers: s.mods,
                 }) {
-                    eprintln!("weld demo: mouse button failed: {err}");
+                    Ok(()) => log::info!("send_mouse_input(click) -> Ok"),
+                    Err(err) => log::error!("send_mouse_input(click) -> {err}"),
                 }
             },
 
@@ -397,7 +498,7 @@ impl ApplicationHandler for DemoApp {
                     MouseScrollDelta::LineDelta(x, y) => ((x * 20.0) as i32, (y * 20.0) as i32),
                     MouseScrollDelta::PixelDelta(d) => (d.x as i32, d.y as i32),
                 };
-                if let Err(err) = s.producer.send_mouse_input(MouseEvent {
+                let _ = s.producer.send_mouse_input(MouseEvent {
                     x: s.cursor.0 as i32,
                     y: s.cursor.1 as i32,
                     button: MouseButton::Left,
@@ -406,17 +507,33 @@ impl ApplicationHandler for DemoApp {
                         delta_y: dy,
                     },
                     modifiers: s.mods,
-                }) {
-                    eprintln!("weld demo: mouse wheel failed: {err}");
-                }
+                });
             },
 
             WindowEvent::RedrawRequested => {
+                s.cef_runtime.do_message_loop_work();
+
+                if self
+                    .timeout_at
+                    .is_some_and(|timeout_at| Instant::now() >= timeout_at)
+                {
+                    log::info!("gracefully closing after configured timeout");
+                    // Report here too, as demo-weld-mac does. Without it a run
+                    // that times out waiting for frames which never arrive
+                    // says nothing about the frames it did import, and a
+                    // report taken long after the last paint is exactly what
+                    // tells a decayed buffer from a fresh one.
+                    self.fixture_result = Some(report(s));
+                    let _ = s.producer.close();
+                    el.exit();
+                    return;
+                }
+
                 match s.producer.acquire_frame(&s.host_ctx) {
                     Ok(Some(new_frame)) => {
                         s.frames_imported += 1;
-                        eprintln!(
-                            "weld demo: imported frame #{} ({}x{} {:?})",
+                        log::info!(
+                            "imported frame #{} ({}x{} {:?})",
                             s.frames_imported,
                             new_frame.size.width,
                             new_frame.size.height,
@@ -425,8 +542,15 @@ impl ApplicationHandler for DemoApp {
                         s.frame = Some(new_frame);
                     },
                     Ok(None) => {},
-                    Err(err) => {
-                        eprintln!("weld demo: acquire_frame failed: {err}");
+                    Err(e) => {
+                        // Rate-limited on purpose. A GPU that cannot import
+                        // CEF's buffer fails on *every* paint, and an animating
+                        // page paints forever: logging each one filled a 7.5G
+                        // tmpfs during an IME test and took the run with it.
+                        s.import_errors += 1;
+                        if s.import_errors == 1 || s.import_errors % 500 == 0 {
+                            log::error!("acquire_frame error (x{}): {e}", s.import_errors);
+                        }
                     },
                 }
 
@@ -434,7 +558,7 @@ impl ApplicationHandler for DemoApp {
                     s.focus_attempted = true;
                     match s.producer.move_focus(FocusDirection::Forward) {
                         Ok(()) => s.focus_pending = false,
-                        Err(err) => eprintln!("weld demo: deferred move_focus failed: {err}"),
+                        Err(err) => log::warn!("deferred move_focus failed: {err}"),
                     }
                 }
 
@@ -443,65 +567,145 @@ impl ApplicationHandler for DemoApp {
                 // every frame.
                 match s.producer.acquire_popup(&s.host_ctx) {
                     Ok(Some(popup)) => {
-                        eprintln!(
-                            "weld demo: imported popup {}x{} at {},{}",
-                            popup.rect.width, popup.rect.height, popup.rect.x, popup.rect.y
+                        log::info!(
+                            "imported popup {}x{} at {},{}",
+                            popup.rect.width,
+                            popup.rect.height,
+                            popup.rect.x,
+                            popup.rect.y
                         );
                         s.popup = Some(popup);
                     },
                     Ok(None) => {},
-                    Err(err) => eprintln!("weld demo: acquire_popup failed: {err}"),
+                    Err(e) => log::error!("acquire_popup error: {e}"),
                 }
                 if s.producer.popup_rect().is_none() && s.popup.take().is_some() {
-                    eprintln!("weld demo: popup closed");
+                    log::info!("popup closed");
                 }
 
                 // The page owns the cursor's meaning; the host owns the
                 // pointer. Nothing shows an I-beam unless we apply it.
                 if let Some(shape) = s.producer.poll_cursor_shape() {
-                    eprintln!("weld demo: cursor -> {shape:?}");
+                    log::info!("cursor -> {shape:?}");
                     s.window.set_cursor(winit_cursor(&shape));
                 }
 
-                // WELD_COOKIE_URL: request the store once a page has loaded,
-                // then print whatever comes back. Proves the async read.
-                if !s.cookies_requested
-                    && s.frames_drawn > 90
-                    && let Ok(url) = std::env::var("WELD_COOKIE_URL")
-                {
-                    s.cookies_requested = true;
-                    // Write one first, so the read has something to find
-                    // even on a site that sets none.
-                    let probe = welding::Cookie {
-                        name: "weld_probe".into(),
-                        value: "w5".into(),
-                        domain: "example.com".into(),
-                        path: "/".into(),
-                        ..Default::default()
-                    };
-                    match s.producer.set_cookie(&url, &probe) {
-                        Ok(()) => eprintln!("weld demo: set_cookie accepted"),
-                        Err(e) => eprintln!("weld demo: set_cookie failed: {e}"),
-                    }
-                    match s
-                        .producer
-                        .request_cookies(WebRequestId::new(4_294_967_297), Some(&url))
-                    {
-                        Ok(()) => eprintln!("weld demo: requested cookies for {url}"),
-                        Err(e) => eprintln!("weld demo: request_cookies failed: {e}"),
+                while let Some(event) = s.producer.poll_web_event() {
+                    match event {
+                        welding::CefSurfaceEvent::Navigation(event) => {
+                            log::info!("nav: {event:?}");
+                            scripted::recover_if_crashed(&mut s.producer, &s.recover_url, &event);
+                            scripted::answer_auth_if_challenged(&mut s.producer, &event);
+                            scripted::answer_permission_if_asked(&mut s.producer, &event);
+                            scripted::finish_page_drag_if_started(&mut s.producer, &event);
+                        },
+                        welding::CefSurfaceEvent::WebMessage(message) => {
+                            log::info!("WEB MESSAGE => {message}");
+                        },
+                        welding::CefSurfaceEvent::ScriptCompleted { id, result } => match result {
+                            Ok(json) => log::info!("SCRIPT #{} => {json}", id.get()),
+                            Err(err) => log::error!("SCRIPT #{} threw: {err}", id.get()),
+                        },
+                        welding::CefSurfaceEvent::CookiesCompleted { id, result } => match result {
+                            Ok(cookies) => {
+                                log::info!("COOKIES #{} n={}", id.get(), cookies.len());
+                                for c in cookies.iter().take(3) {
+                                    log::info!("  {}={} domain={}", c.name, c.value, c.domain);
+                                }
+                            },
+                            Err(err) => {
+                                log::error!("COOKIES #{} failed: {err}", id.get());
+                            },
+                        },
+                        _ => {},
                     }
                 }
-                // WELD_SCRIPT: evaluate once the page is up, then print the
-                // value the renderer sent back.
-                if !s.script_requested
-                    && s.frames_drawn > 90
-                    && let Ok(script) = std::env::var("WELD_SCRIPT")
-                {
-                    s.script_requested = true;
-                    let id = WebRequestId::new(4_294_967_296);
-                    match s.producer.request_script_result(id, &script) {
-                        Ok(()) => eprintln!("weld demo: script request #{id}: {script}"),
-                        Err(e) => eprintln!("weld demo: request_script_result failed: {e}"),
+
+                // Parity battery: one run reports frames, script results,
+                // HiDPI layout and cookies, so the same evidence exists on
+                // every platform.
+                s.ticks += 1;
+                if s.cdp_ticks == 200 || s.ticks == 200 {
+                    if let Ok(text) = std::env::var("WELD_FIND") {
+                        match s.producer.find(&text, true, false, false) {
+                            Ok(()) => eprintln!("weld demo: find {text:?}"),
+                            Err(e) => eprintln!("weld demo: find failed: {e}"),
+                        }
+                    }
+                    if let Ok(pdf) = std::env::var("WELD_PDF") {
+                        match s.producer.print_to_pdf(std::path::Path::new(&pdf)) {
+                            Ok(()) => eprintln!("weld demo: print_to_pdf {pdf}"),
+                            Err(e) => eprintln!("weld demo: print_to_pdf failed: {e}"),
+                        }
+                    }
+                    if std::env::var("WELD_PRINT").is_ok() {
+                        match s.producer.print() {
+                            Ok(()) => eprintln!("weld demo: print dialog requested"),
+                            Err(e) => eprintln!("weld demo: print failed: {e}"),
+                        }
+                    }
+                    if std::env::var("WELD_ZOOM").is_ok() {
+                        let _ = s.producer.zoom(welding::ZoomCommand::In);
+                        let _ = s.producer.zoom(welding::ZoomCommand::In);
+                    }
+                    eprintln!(
+                        "weld demo: can_go_back={} can_go_forward={}",
+                        s.producer.can_go_back(),
+                        s.producer.can_go_forward()
+                    );
+                }
+                if !s.snapshot_requested && s.ticks > 90 && s.snapshot_path.is_some() {
+                    s.snapshot_requested = true;
+                    match s.producer.request_snapshot_png() {
+                        Ok(id) => eprintln!("weld demo: PNG snapshot #{id} requested"),
+                        Err(e) => eprintln!("weld demo: snapshot request failed: {e}"),
+                    }
+                }
+                // WELD_CDP=<method> sends one CDP call, then prints every
+                // reply and event as it arrives.
+                if let Ok(method) = std::env::var("WELD_CDP") {
+                    s.cdp_ticks += 1;
+                    if s.cdp_ticks == 200 {
+                        let json = format!(r#"{{"id":1,"method":"{method}"}}"#);
+                        match s.producer.send_devtools_message(&json) {
+                            Ok(()) => eprintln!("weld demo: CDP sent {json}"),
+                            Err(e) => eprintln!("weld demo: CDP send failed: {e}"),
+                        }
+                    }
+                    while let Some(msg) = s.producer.poll_devtools_message() {
+                        eprintln!("weld demo: CDP <- {}", &msg[..msg.len().min(110)]);
+                    }
+                }
+                // The scripted gestures, for a machine nobody is sitting at.
+                s.scripted.tick(&mut s.producer, s.frames_imported > 0);
+                // Ticks, not imported frames: accelerated OSR only paints on
+                // change, so a static page yields one frame and the battery
+                // would never fire.
+                if !s.battery_started && s.ticks > 60 {
+                    s.battery_started = true;
+                    if let Ok(script) = std::env::var("WELD_SCRIPT") {
+                        let id = welding::WebRequestId::new(4_294_967_296);
+                        match s.producer.request_script_result(id, &script) {
+                            Ok(()) => log::info!("script request #{}", id.get()),
+                            Err(e) => log::error!("request_script_result failed: {e}"),
+                        }
+                    }
+                    if let Ok(url) = std::env::var("WELD_COOKIE_URL") {
+                        let probe = welding::Cookie {
+                            name: "weld_probe".into(),
+                            value: "parity".into(),
+                            domain: "example.com".into(),
+                            path: "/".into(),
+                            ..Default::default()
+                        };
+                        match s.producer.set_cookie(&url, &probe) {
+                            Ok(()) => log::info!("set_cookie accepted"),
+                            Err(e) => log::error!("set_cookie failed: {e}"),
+                        }
+                        let id = welding::WebRequestId::new(4_294_967_297);
+                        if let Err(e) = s.producer.request_cookies(id, Some(&url)) {
+                            log::error!("request_cookies failed: {e}");
+                        }
                     }
                 }
                 if let Some(completion) = s.producer.poll_snapshot_png() {
@@ -525,97 +729,17 @@ impl ApplicationHandler for DemoApp {
                         Err(e) => eprintln!("weld demo: snapshot #{snapshot_id} failed: {e}"),
                     }
                 }
-
-                while let Some(event) = s.producer.poll_web_event() {
-                    match event {
-                        CefSurfaceEvent::Navigation(event) => {
-                            eprintln!("weld demo: navigation event: {event:?}");
-                            scripted::recover_if_crashed(&mut s.producer, &s.recover_url, &event);
-                            scripted::answer_auth_if_challenged(&mut s.producer, &event);
-                            scripted::answer_permission_if_asked(&mut s.producer, &event);
-                            scripted::finish_page_drag_if_started(&mut s.producer, &event);
-                        },
-                        CefSurfaceEvent::WebMessage(message) => {
-                            eprintln!("weld demo: web message: {message}");
-                        },
-                        CefSurfaceEvent::ScriptCompleted { id, result } => match result {
-                            Ok(json) => eprintln!("weld demo: SCRIPT #{id} => {json}"),
-                            Err(err) => eprintln!("weld demo: SCRIPT #{id} threw: {err}"),
-                        },
-                        CefSurfaceEvent::CookiesCompleted { id, result } => match result {
-                            Ok(cookies) => {
-                                eprintln!("weld demo: COOKIES #{id} n={}", cookies.len());
-                                for c in cookies.iter().take(5) {
-                                    eprintln!(
-                                        "weld demo:   {}={} domain={} path={} secure={} http_only={}",
-                                        c.name, c.value, c.domain, c.path, c.secure, c.http_only
-                                    );
-                                }
-                            },
-                            Err(err) => eprintln!("weld demo: COOKIES #{id} failed: {err}"),
-                        },
-                        _ => {},
+                // Unattended verdict, the same instrument demo-weld-mac uses:
+                // a window nobody is watching proves nothing, so read the
+                // imported pixels back and say what they were.
+                if let Some(limit) = exit_after_frames() {
+                    if s.frames_imported >= limit {
+                        self.fixture_result = Some(report(s));
+                        let _ = s.producer.close();
+                        el.exit();
+                        return;
                     }
                 }
-
-                // The scripted gestures, for a machine nobody is sitting at:
-                // a <select> dropdown needs a real click, and a key never
-                // reaches the DOM without a real key event.
-                s.frames_drawn += 1;
-                // WELD_FIND=<text> searches once the page is up; WELD_ZOOM
-                // steps the zoom and reports where it landed.
-                if s.frames_drawn == 200 {
-                    if let Ok(text) = std::env::var("WELD_FIND") {
-                        match s.producer.find(&text, true, false, false) {
-                            Ok(()) => eprintln!("weld demo: find {text:?}"),
-                            Err(e) => eprintln!("weld demo: find failed: {e}"),
-                        }
-                    }
-                    if let Ok(pdf) = std::env::var("WELD_PDF") {
-                        match s.producer.print_to_pdf(std::path::Path::new(&pdf)) {
-                            Ok(()) => eprintln!("weld demo: print_to_pdf {pdf}"),
-                            Err(e) => eprintln!("weld demo: print_to_pdf failed: {e}"),
-                        }
-                    }
-                    if std::env::var("WELD_PRINT").is_ok() {
-                        match s.producer.print() {
-                            Ok(()) => eprintln!("weld demo: print dialog requested"),
-                            Err(e) => eprintln!("weld demo: print failed: {e}"),
-                        }
-                    }
-                    if std::env::var("WELD_ZOOM").is_ok() {
-                        let _ = s.producer.zoom(welding::ZoomCommand::In);
-                        let _ = s.producer.zoom(welding::ZoomCommand::In);
-                        eprintln!("weld demo: zoom level now {}", s.producer.zoom_level());
-                    }
-                    eprintln!(
-                        "weld demo: can_go_back={} can_go_forward={}",
-                        s.producer.can_go_back(),
-                        s.producer.can_go_forward()
-                    );
-                }
-                if !s.snapshot_requested && s.frames_drawn > 90 && s.snapshot_path.is_some() {
-                    s.snapshot_requested = true;
-                    match s.producer.request_snapshot_png() {
-                        Ok(id) => eprintln!("weld demo: PNG snapshot #{id} requested"),
-                        Err(e) => eprintln!("weld demo: snapshot request failed: {e}"),
-                    }
-                }
-                // WELD_CDP=<method> sends one CDP call once the page is up,
-                // then every reply and event is printed as it arrives.
-                if let Ok(method) = std::env::var("WELD_CDP") {
-                    if s.frames_drawn == 200 {
-                        let json = format!(r#"{{"id":1,"method":"{method}"}}"#);
-                        match s.producer.send_devtools_message(&json) {
-                            Ok(()) => eprintln!("weld demo: CDP sent {json}"),
-                            Err(e) => eprintln!("weld demo: CDP send failed: {e}"),
-                        }
-                    }
-                    while let Some(msg) = s.producer.poll_devtools_message() {
-                        eprintln!("weld demo: CDP <- {}", &msg[..msg.len().min(110)]);
-                    }
-                }
-                s.scripted.tick(&mut s.producer, s.frames_imported > 0);
 
                 let output = match s.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t)
@@ -631,7 +755,7 @@ impl ApplicationHandler for DemoApp {
                         return;
                     },
                     wgpu::CurrentSurfaceTexture::Validation => {
-                        eprintln!("weld demo: surface validation error");
+                        log::error!("surface validation error");
                         return;
                     },
                 };
@@ -717,166 +841,91 @@ impl ApplicationHandler for DemoApp {
                 }
 
                 s.host_ctx.queue.submit([enc.finish()]);
+
+                // Read the swapchain back before it goes to the compositor.
+                // Whatever is in here is what the render pass produced, so a
+                // black image means the blit failed and a page means it did
+                // not, with no compositor or screen-capture in the path.
+                if s.present_dump.is_some() && Instant::now() >= s.present_dump_at {
+                    let path = s.present_dump.take().expect("checked is_some");
+                    match probe::dump_ppm(
+                        &s.host_ctx.device,
+                        &s.host_ctx.queue,
+                        &output.texture,
+                        &path.to_string_lossy(),
+                    ) {
+                        Ok(()) => log::info!(
+                            "present dump -> {} ({} frame(s) imported, holding a frame: {})",
+                            path.display(),
+                            s.frames_imported,
+                            s.frame.is_some()
+                        ),
+                        Err(e) => log::error!("present dump failed: {e}"),
+                    }
+                }
+
                 // wgpu 30 moved presentation from SurfaceTexture to Queue.
                 s.host_ctx.queue.present(output);
-                // Outside fixture mode this counts presentation ticks so a
-                // static accelerated browser can still finish. The animated
-                // pixel fixture counts imported frames and cannot report
-                // before a native texture actually arrives.
-                let frame_progress = if pixel_fixture_enabled() {
-                    s.frames_imported
-                } else {
-                    s.frames_drawn
-                };
-                let frame_limit_reached = std::env::var("WELD_EXIT_AFTER_FRAMES")
-                    .ok()
-                    .and_then(|n| n.parse::<u32>().ok())
-                    .is_some_and(|n| frame_progress >= n);
-                let timeout_reached = self
-                    .timeout
-                    .is_some_and(|timeout| self.started_at.elapsed() >= timeout);
-                if !s.closing && (frame_limit_reached || timeout_reached) {
-                    if timeout_reached {
-                        eprintln!("weld demo: exit after configured timeout");
-                    } else {
-                        eprintln!("weld demo: exit after {frame_progress} frames");
-                    }
-                    if pixel_fixture_enabled() {
-                        self.fixture_result = Some(report(s));
-                    }
-                    s.closing = true;
-                    if let Err(e) = s.producer.close() {
-                        eprintln!("weld demo: close failed: {e}");
-                        el.exit();
-                    }
-                }
-                if s.closing && s.producer.is_closed() {
-                    el.exit();
-                } else {
-                    s.window.request_redraw();
-                }
+                s.window.request_redraw();
             },
 
             _ => {},
-        }
-    }
-
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let Some(s) = self.state.as_mut() else {
-            return;
-        };
-
-        if s.closing {
-            if s.producer.is_closed() {
-                eprintln!("weld demo: CEF browser closed; exiting event loop");
-                el.exit();
-            } else {
-                s.window.request_redraw();
-            }
-        } else {
-            s.window.request_redraw();
         }
     }
 }
 
 // ── main ──────────────────────────────────────────────────────────────────────
 
-#[allow(dead_code)]
-pub(crate) fn run_direct() -> i32 {
+pub fn main() {
     // MUST be first: CEF re-invokes this binary for renderer/GPU/utility subprocesses.
     let cef_path = std::env::var("CEF_PATH")
-        .expect("CEF_PATH must point to the CEF binary distribution (contains libcef.dll)");
-    let sandbox = CefSandboxMode::UnsandboxedTrustedContent;
+        .expect("CEF_PATH must point to the CEF binary distribution (contains libcef.so)");
+    let sandbox = match std::env::var("WELD_SANDBOX").as_deref() {
+        Ok("sandboxed") => CefSandboxMode::Sandboxed,
+        Ok(value) => panic!("WELD_SANDBOX must be 'sandboxed' or unset, got {value:?}"),
+        Err(std::env::VarError::NotPresent) => CefSandboxMode::UnsandboxedTrustedContent,
+        Err(error) => panic!("WELD_SANDBOX is not valid Unicode: {error}"),
+    };
     if let Some(code) = CefRuntime::execute_process_from(cef_path.as_ref(), sandbox)
-        .expect("weld: CEF subprocess probe failed — is CEF_PATH set correctly?")
+        .expect("welding: CEF subprocess probe failed — is CEF_PATH set correctly?")
     {
-        return code;
+        std::process::exit(code);
     }
 
-    let runtime_config = runtime_config(&cef_path, sandbox);
-    let runtime = CefRuntime::initialize(runtime_config).expect("weld: CEF initialize failed");
-    run_browser(runtime)
-}
+    // env_logger is initialised after the subprocess fork-guard so the noisy
+    // CEF renderer/GPU helper processes don't all init their own logger.
+    env_logger::init();
 
-/// Run inside CEF's Windows bootstrap/client-DLL contract.
-///
-/// # Safety
-///
-/// The pointers must be the unmodified values received by `RunWinMain`.
-#[allow(dead_code)]
-pub(crate) unsafe fn run_bootstrap(instance: *mut std::ffi::c_void, sandbox_info: *mut u8) -> i32 {
-    // Sandboxed subprocesses may receive a reduced environment. The supported
-    // bundle keeps libcef beside bootstrap.exe, so that location is canonical.
-    let cef_path = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-        .or_else(|| std::env::var_os("CEF_PATH").map(Into::into));
-    let Some(cef_path) = cef_path else {
-        eprintln!("weld demo: cannot locate the bundled CEF distribution");
-        return 110;
-    };
-    // SAFETY: the exported entry point forwards CEF's values without alteration,
-    // and the bootstrap retains the context for the duration of this call.
-    let context =
-        match unsafe { welding::CefWindowsSandboxContext::from_raw(instance, sandbox_info) } {
-            Ok(context) => context,
-            Err(error) => {
-                eprintln!("weld demo: invalid CEF bootstrap sandbox context: {error}");
-                return 111;
-            },
-        };
-    match context.execute_process(&cef_path) {
-        Ok(Some(code)) => return code,
-        Ok(None) => {},
-        Err(error) => {
-            eprintln!("weld demo: sandboxed CEF subprocess probe failed: {error}");
-            return 112;
-        },
-    }
-
-    let runtime_config = runtime_config(&cef_path.to_string_lossy(), CefSandboxMode::Sandboxed);
-    let runtime = match context.initialize(runtime_config) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("weld demo: sandboxed CEF initialize failed: {error}");
-            return 113;
-        },
-    };
-    run_browser(runtime)
-}
-
-fn runtime_config(cef_path: &str, sandbox: CefSandboxMode) -> CefRuntimeConfig {
-    let mut runtime_config = CefRuntimeConfig::new(cef_path, sandbox);
-    // WELD_SWITCHES=disable-popup-blocking,lang=en-GB
-    if let Ok(list) = std::env::var("WELD_SWITCHES") {
-        runtime_config.command_line_switches = list
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|s| match s.split_once('=') {
-                Some((k, v)) => (k.to_owned(), Some(v.to_owned())),
-                None => (s.to_owned(), None),
-            })
-            .collect();
-        eprintln!(
-            "weld demo: switches {:?}",
-            runtime_config.command_line_switches
-        );
-    }
+    let mut config = CefRuntimeConfig::new(&cef_path, sandbox);
     // WELD_CACHE_ROOT is the CEF root cache. WELD_PROFILE must name a child
     // path, but its final directory must be left for CEF to create.
-    runtime_config.cache_path = std::env::var_os("WELD_CACHE_ROOT")
+    config.cache_path = std::env::var_os("WELD_CACHE_ROOT")
         .map(Into::into)
-        .or_else(|| Some(std::env::temp_dir().join("wgpu-weld-demo-cache")));
-    // WELD_UA replaces the whole User-Agent; WELD_UA_PRODUCT only the token.
-    runtime_config.user_agent = std::env::var("WELD_UA").ok();
-    runtime_config.user_agent_product = std::env::var("WELD_UA_PRODUCT").ok();
-    runtime_config
-}
-
-fn run_browser(runtime: CefRuntime) -> i32 {
-    // Renderer/GPU helpers returned above before logging is initialized.
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .try_init();
+        .or_else(|| Some(std::env::temp_dir().join("welding-demo-linux-cache")));
+    config.user_agent = std::env::var("WELD_UA").ok();
+    config.user_agent_product = std::env::var("WELD_UA_PRODUCT").ok();
+    // A fresh CEF profile otherwise blocks inside CefInitialize on Chromium's
+    // first-run EULA, before winit can create a window or enforce the demo
+    // timeout. Hosts may add further switches through WELD_SWITCHES.
+    config.command_line_switches = vec![
+        ("no-first-run".into(), None),
+        ("no-default-browser-check".into(), None),
+    ];
+    // WELD_SWITCHES=disable-popup-blocking,lang=en-GB
+    if let Ok(list) = std::env::var("WELD_SWITCHES") {
+        config
+            .command_line_switches
+            .extend(
+                list.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| match s.split_once('=') {
+                        Some((k, v)) => (k.to_owned(), Some(v.to_owned())),
+                        None => (s.to_owned(), None),
+                    }),
+            );
+    }
+    eprintln!("weld demo: switches {:?}", config.command_line_switches);
+    let runtime = CefRuntime::initialize(config).expect("welding: CEF initialize failed");
 
     let event_loop = EventLoop::new().expect("event loop creation failed");
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -884,47 +933,121 @@ fn run_browser(runtime: CefRuntime) -> i32 {
     let mut app = DemoApp::new(runtime);
     event_loop.run_app(&mut app).expect("event loop error");
     if pixel_fixture_enabled() && app.fixture_result != Some(true) {
-        return 1;
+        std::process::exit(1);
     }
-    0
 }
 
-fn report(state: &DemoState) -> bool {
-    let Some(frame) = state.frame.as_ref() else {
-        eprintln!("PIXEL FIXTURE FAIL: no frame was ever imported");
-        return false;
+/// Shared vocabulary to winit's icons.
+fn winit_cursor(shape: &welding::CursorShape) -> winit::window::Cursor {
+    use welding::CursorShape as S;
+    use winit::window::CursorIcon as I;
+    let icon = match shape {
+        S::Default => I::Default,
+        S::Pointer => I::Pointer,
+        S::Text => I::Text,
+        S::Wait => I::Wait,
+        S::Crosshair => I::Crosshair,
+        S::Move => I::Move,
+        S::NotAllowed => I::NotAllowed,
+        S::Help => I::Help,
+        S::Progress => I::Progress,
+        S::ResizeNs => I::NsResize,
+        S::ResizeEw => I::EwResize,
+        S::ResizeNeSw => I::NeswResize,
+        S::ResizeNwSe => I::NwseResize,
+        S::ResizeAll => I::AllScroll,
+        S::Grab => I::Grab,
+        S::Grabbing => I::Grabbing,
+        S::ZoomIn => I::ZoomIn,
+        S::ZoomOut => I::ZoomOut,
+        S::Custom(_) => I::Default,
+        _ => I::Default,
     };
-    let Some(expected) = pixel_fixture_expected(frame.format) else {
-        eprintln!(
-            "PIXEL FIXTURE FAIL: unsupported texture format {:?}",
-            frame.format
-        );
-        return false;
-    };
-    match probe::sample(
-        &state.host_ctx.device,
-        &state.host_ctx.queue,
-        &frame.texture,
-    ) {
-        Ok(readback) => {
-            let matched = readback.matching_pixels(expected, PIXEL_TOLERANCE);
-            let total = readback.total_pixels();
-            if matched == total {
-                eprintln!(
-                    "PIXEL FIXTURE PASS: {matched}/{total} center pixels at {:?} matched {:?} ±{PIXEL_TOLERANCE}",
-                    readback.origin, expected
-                );
-                true
-            } else {
-                eprintln!(
-                    "PIXEL FIXTURE FAIL: {matched}/{total} center pixels at {:?} matched {:?} ±{PIXEL_TOLERANCE}; first pixels {:?}",
-                    readback.origin, expected, readback.first_pixels
-                );
-                false
+    icon.into()
+}
+
+/// `WELD_EXIT_AFTER_FRAMES=N`: probe frame N and exit.
+fn exit_after_frames() -> Option<u32> {
+    std::env::var("WELD_EXIT_AFTER_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+}
+
+/// `WELD_TIMEOUT_SECS=N`: end a scripted run even if the GPU cannot import
+/// CEF's frame. This preserves input and browser receipts on AMD/RADV hosts
+/// whose DMABUF modifier is currently unsupported by wgpu.
+fn exit_after_seconds() -> Option<Duration> {
+    std::env::var("WELD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+/// Read the center of the imported texture back and report what landed there.
+fn report(s: &mut DemoState) -> bool {
+    match s.frame.as_ref() {
+        Some(frame) => {
+            if let Ok(path) = std::env::var("WELD_TEXTURE_DUMP") {
+                match probe::dump_ppm(&s.host_ctx.device, &s.host_ctx.queue, &frame.texture, &path)
+                {
+                    Ok(()) => log::info!("texture dump -> {path}"),
+                    Err(e) => log::error!("texture dump failed: {e}"),
+                }
+            }
+            match probe::sample(&s.host_ctx.device, &s.host_ctx.queue, &frame.texture) {
+                Ok(rb) if pixel_fixture_enabled() => {
+                    let Some(expected) = pixel_fixture_expected(frame.format) else {
+                        log::error!(
+                            "PIXEL FIXTURE FAIL: unsupported texture format {:?}",
+                            frame.format
+                        );
+                        return false;
+                    };
+                    let matched = rb.matching_pixels(expected, PIXEL_TOLERANCE);
+                    let total = rb.total_pixels();
+                    if matched == total {
+                        log::info!(
+                            "PIXEL FIXTURE PASS: {matched}/{total} center pixels at {:?} matched {:?} ±{PIXEL_TOLERANCE}",
+                            rb.origin,
+                            expected
+                        );
+                        true
+                    } else {
+                        log::error!(
+                            "PIXEL FIXTURE FAIL: {matched}/{total} center pixels at {:?} matched {:?} ±{PIXEL_TOLERANCE}; first pixels {:?}",
+                            rb.origin,
+                            expected,
+                            rb.first_pixels
+                        );
+                        false
+                    }
+                },
+                Ok(rb) if rb.looks_painted() => {
+                    log::info!(
+                        "VALIDATION PASS: {} frame(s) imported, {}/{} bytes non-zero, center {:?}, first pixels {:?}",
+                        s.frames_imported,
+                        rb.non_zero_bytes,
+                        rb.total_bytes,
+                        rb.origin,
+                        rb.first_pixels
+                    );
+                    true
+                },
+                Ok(rb) => {
+                    log::error!(
+                        "VALIDATION FAIL: imported but entirely zero ({} bytes)",
+                        rb.total_bytes
+                    );
+                    false
+                },
+                Err(e) => {
+                    log::error!("VALIDATION FAIL: readback failed: {e}");
+                    false
+                },
             }
         },
-        Err(error) => {
-            eprintln!("PIXEL FIXTURE FAIL: readback failed: {error}");
+        None => {
+            log::error!("VALIDATION FAIL: no frame was ever imported");
             false
         },
     }
@@ -954,47 +1077,6 @@ fn pixel_fixture_expected(format: wgpu::TextureFormat) -> Option<[u8; 4]> {
     }
 }
 
-/// `WELD_TIMEOUT_SECS=N`: gracefully close an unattended run after N seconds.
-/// Unlike the frame limit, this works when a real GPU rejects CEF's native
-/// frame import but the browser/input path is still being tested.
-fn exit_after_seconds() -> Option<Duration> {
-    std::env::var("WELD_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-}
-
-/// Shared vocabulary to winit's icons.
-fn winit_cursor(shape: &welding::CursorShape) -> winit::window::Cursor {
-    use welding::CursorShape as S;
-    use winit::window::CursorIcon as I;
-    let icon = match shape {
-        S::Default => I::Default,
-        S::Pointer => I::Pointer,
-        S::Text => I::Text,
-        S::Wait => I::Wait,
-        S::Crosshair => I::Crosshair,
-        S::Move => I::Move,
-        S::NotAllowed => I::NotAllowed,
-        S::Help => I::Help,
-        S::Progress => I::Progress,
-        S::ResizeNs => I::NsResize,
-        S::ResizeEw => I::EwResize,
-        S::ResizeNeSw => I::NeswResize,
-        S::ResizeNwSe => I::NwseResize,
-        S::ResizeAll => I::AllScroll,
-        S::Grab => I::Grab,
-        S::Grabbing => I::Grabbing,
-        S::ZoomIn => I::ZoomIn,
-        S::ZoomOut => I::ZoomOut,
-        // Includes CEF's "hidden cursor" request, which winit expresses as
-        // set_cursor_visible rather than an icon; left as Default here.
-        S::Custom(_) => I::Default,
-        _ => I::Default,
-    };
-    icon.into()
-}
-
 /// WELD_SCALE pins the scale factor for testing HiDPI on a 1x display. When it
 /// is set it has to survive winit's ScaleFactorChanged, which reports the real
 /// display density.
@@ -1019,5 +1101,5 @@ fn env_background() -> Option<[u8; 3]> {
 }
 
 fn log_scale_err(err: welding::WeldError) {
-    eprintln!("weld demo: set_scale_factor failed: {err}");
+    log::error!("set_scale_factor failed: {err}");
 }

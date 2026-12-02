@@ -4,316 +4,102 @@ Embed Chromium in a `wgpu` application. `welding` drives the Chromium Embedded
 Framework in accelerated off-screen rendering mode and hands each painted frame
 to the host as a GPU texture on the host's own device, with no CPU round trip.
 
+This crate supports Linux with the Vulkan backend of wgpu 30. CEF's DMABUF
+output is imported through [`grafting`](https://crates.io/crates/grafting).
+On other operating systems the crate compiles to nothing.
+
 Use it when you want a full Chromium in your renderer, and you are willing to
-ship Chromium to get it. If you would rather use the webview the OS already
-has, its sibling [`scrying`](https://crates.io/crates/scrying) covers that lane;
-[`grafting`](https://crates.io/crates/grafting) is the texture-interop core all
-three Weld platform imports use.
+ship Chromium to get it. `welding::wgpu` re-exports the wgpu version the crate
+was built against, so public device and texture types cannot silently come
+from a different major.
 
-The crate defaults to wgpu 30 and also carries `wgpu-29` and `wgpu-28`
-features. Pick the row matching the host, with default features disabled for
-29 or 28. `welding::wgpu` re-exports the selected version so public device and
-texture types cannot silently come from a different major.
+The crate targets CEF 154 or newer (`cef` `>=154.5.0`), and needs the matching
+CEF binaries at runtime.
 
-The current CEF runtime is intentionally explicit about its security posture:
-pass `CefSandboxMode::UnsandboxedTrustedContent` to the subprocess entry point
-and to `CefRuntimeConfig::new`. That mode disables Chromium's process sandbox
-and is for trusted-content embedding, not arbitrary untrusted browsing.
+## Status
 
-**The default row changed in 0.11.0**, from 29 to 30. A consumer taking default
-features moves major with it; pin `default-features = false, features =
-["wgpu-29"]` to stay where you were.
-
-How far each row has been taken:
-
-| row | evidence |
+| Feature | Linux |
 | --- | --- |
-| `wgpu-30` (default) | live GPU-import receipts on all three paths; the current Graft-backed wrappers compile on Windows, Apple Silicon, and AMD/RADV Linux |
-| `wgpu-29` | compiles on all three hosts; DX12 and Metal retain their live receipts, while content-preserving CEF DMABUF import now returns a typed version error |
-| `wgpu-28` | compiles on all three hosts; **not** exercised on hardware, and CEF DMABUF import returns the same typed version error |
+| Accelerated frame import | DMABUF to Vulkan [^linux] |
+| Mouse, wheel, keyboard, touch | verified |
+| Cursor shape, HiDPI scale factor, IME composition | verified |
+| Navigation, title and console events | verified |
+| Cookies, script results, command-line switches | verified |
+| Popup widgets (`<select>`) | opens and reports geometry; import not re-measured |
+| Visibility (`set_visible`) | wired |
+| Renderer crash recovery | event not delivered [^linuxcrash] |
+| DevTools window | refused by design [^devtools] |
+| DevTools protocol (CDP) | verified |
+| Permission requests, context menus | verified |
+| Downloads | untested on CEF 151 and later |
+| Find in page, zoom, history state | verified [^zoomlevel] |
+| Print to PDF, user agent override | verified |
+| System printer dialog | unavailable [^linuxprint] |
+| Host/page drag-drop, PNG snapshot | verified |
+| Per-producer profile | verified |
+| Auth challenges | wired, never observed to fire [^auth] |
 
-Version 0.15.0 targets CEF 154 (`154.5.0+154.0.34`, Chromium
-`154.0.8037.98`) through `cef` 154.5.0, and needs those CEF binaries at
-runtime; CEF 151 binaries are not supported. The migration was qualified on
-Windows (receipts under `../docs/receipts/cef154_windows_20261007/`). The
-historical tables below continue to describe CEF 151, with fresh Mac and Linux
-runtime gates still open. Main's lockfile has since moved to CEF 156
-(`156.7.0+156.0.31`) under a `>=154.5.0` requirement; see the repository README
-for what has run there.
+"verified" means observed working on hardware. "wired" means implemented but
+not exercised.
 
-## 0.15.0 (2026-10-17)
-
-Breaking changes, which justify the minor bump:
-
-- The minimum supported Rust version is 1.97.1 (was 1.92).
-- `cef` moves from 151 to 154.5.0, with the `sandbox` feature enabled.
-- `ScriptResult` is removed; script completions now arrive as
-  `CefSurfaceEvent::ScriptCompleted` events (the new non-exhaustive
-  `CefSurfaceEvent`) carrying the caller's request ID (`WebRequestId`).
-
-Additions: an enforcing `CefSandboxMode` variant for Linux, macOS and Windows
-(Windows uses CEF's `bootstrap.exe` plus `CefWindowsSandboxContext`; the
-Windows import was qualified on CEF 154), `CefRuntime::try_run_subprocess`
-and `WeldError::SandboxSetup` for surfacing sandbox setup failures, owned
-native frames from every CEF producer, and neutral native frame pixel metadata
-(`NativeFramePixelFormat`). `CefSandboxMode::UnsandboxedTrustedContent` keeps
-the previous behaviour.
-
-## State at 0.14.1, 2026-09-04
-
-Version 0.14.1 was the previous published release. It refuses CEF 151's unsafe
-native DevTools window on every platform while preserving the supported CDP
-path. Version 0.14.0 made retained Metal frames move-only, and each platform
-demo has an embedded dodger-blue pixel fixture that exits unsuccessfully on a
-mismatch.
-Version 0.12.0 was the first one where accelerated GPU import worked on **every**
-desktop platform. Linux had only
-ever worked on Intel/Mesa; AMD/RADV was refused with a typed error until
-0.12.0, for reasons the `[^linux]` note below explains.
-
-Welding uses published `grafting` 0.6.0 and delegates every native wgpu wrapper
-to its owned, value-consuming import API. CEF-specific callback
-ownership, the Windows copy, IOSurface construction, and Linux modifier policy
-remain here. DX12 converts Weld's owned handle into `OwnedHandle` once, Metal
-moves the retained `MTLTexture`, and Linux hands Graft a deduplicated `OwnedFd`
-buffer table with per-plane indices. Required CI jobs compile the real CEF demo
-on Windows, macOS, and Linux in addition to the nine-row library matrix. Trusted
-runners execute the pixel fixture on NVIDIA/DX12, RADV/native Wayland, Intel
-Metal, and Apple Silicon Metal.
-
-**0.13.0 builds against CEF 151** (`cef` `151.8.0+151.3.24`); 0.12.0 shipped
-CEF 147 and 0.12.1 moved the published line to 151. The library compiled
-unchanged across those Chromium majors.
-
-`scripts/parity-battery.sh` ran on all four machines on 2026-08-17:
-
-| machine | result |
-| --- | --- |
-| Windows 11, RTX 4060 | 12 pass, 2 live, 1 fail |
-| Fedora 44, AMD Renoir/RADV | 12 pass, 2 live, 1 fail |
-| macOS 26.5, Apple M4 | 12 pass, 2 live, 1 fail |
-| macOS 15.7, Intel iMac | 11 pass, 2 live, 2 fail |
-
-Import, input, find, zoom, IME, context menu, touch, page drag,
-script/PDF/UA, visibility and crash recovery hold everywhere on 151.
-
-**Only two things fail, and neither is new behaviour discovered by accident.**
-DevTools is a real 151 regression on Windows and Linux, see [^devtools]. The
-Intel iMac's second failure is the `<select>` popup, which is the known macOS
-split in [^macpopup] reproducing rather than anything breaking: the page
-loaded, the click landed, no popup surface was delivered and nothing reported
-an error. The battery cannot tell a documented platform difference from a
-fault, so it reports that as a failure and this note supplies the reading.
-
-CDP and downloads were both recorded live in the first pass because the
-battery asserted nothing for them. Both work on 151:
-
-```text
-CDP sent {"id":1,"method":"Browser.getVersion"}
-CDP <-   {"id":1,"result":{"protocolVersion":"1.3","product":"Chrome/151.0.7922.138",...}}
-```
-
-**CDP matters more than the DevTools row above suggests.** It is
-`execute_dev_tools_method`, a different CEF call from the `show_dev_tools`
-window that crashes on 151, and it is the path a host uses to drive its own
-inspector pane. A host that never opens CEF's native window is unaffected by
-that regression.
-
-**Downloads work on 151. The earlier failure was a path format, and CEF hides
-it.** Chased 2026-08-17. CEF on Windows **silently discards** a download whose
-destination contains forward slashes: `on_before_download` is answered, the
-transfer runs to completion and reports every byte, and then nothing is
-written. No file, no `.crdownload` partial, `is_complete` never true and
-`full_path` empty for the life of the item:
-
-```text
-DLPROBE id=1 complete=false canceled=false received=28 total=28 full_path=""
-```
-
-Handing the same download a native `C:\...` destination writes the file
-immediately, with the expected payload. It was never blob-specific and never a
-151 regression: a `data:` URL failed the same way, and both succeed once the
-path is native.
-
-`welding` now normalises the destination to the platform's separators, because
-a host is well within its rights to configure `C:/downloads`, and one under
-Git Bash or any POSIX-shaped config will. The old behaviour had no symptom
-except a file that never appeared.
-
-The battery also grew a `dl-file` row asserting the file exists on disk. The
-original case asserted on `DownloadProgress`, which reported 28 of 28 bytes for
-a transfer that wrote nothing, so the row passed throughout.
-
-Rows not covered by the battery (cookies, console, auth, permissions, the
-system print dialog) were last measured on 147 and have not been re-run.
-
-Every "verified" here was checked by running it on that platform's hardware,
-in one battery per machine: Windows 11 (this laptop), macOS 15.7 on an Intel
-iMac, macOS 26.5 on an Apple Silicon M4 iMac (at a native 2x scale factor),
-and Fedora 44 on a ThinkPad (AMD Renoir/RADV, Mesa 26.1.5).
-
-| | Windows | macOS | Linux |
-| --- | --- | --- | --- |
-| Accelerated frame import | DX12 shared texture | IOSurface to Metal | DMABUF to Vulkan [^linux] |
-| Page renders end to end | verified | verified | verified [^linux] |
-| Mouse, wheel, keyboard | verified | verified | verified |
-| Cursor shape | verified | verified | verified |
-| HiDPI scale factor | verified | verified | verified |
-| Navigation and title events | verified | verified | verified |
-| Console messages | verified | verified | verified |
-| Cookies (read, write, delete) | verified | verified | verified |
-| Script results (JS value back) | verified | verified | verified |
-| Chromium command-line switches | verified | verified | verified |
-| Popup widgets (`<select>`) | verified | **differs by macOS** [^macpopup] | verified on AMD/RADV |
-| Renderer crash recovery | verified | verified | event not delivered [^linuxcrash] |
-| Visibility (`set_visible`) | verified | verified | wired |
-| DevTools window | refused by design [^devtools] | refused by design [^devtools] | refused by design [^devtools] |
-| IME composition | verified | verified | verified |
-| Downloads | verified [^dl] | untested on 151 | untested on 151 |
-| Auth challenges | **never fires** [^auth] | wired | wired |
-| Permission requests | verified | verified | verified |
-| Context menus | verified | verified [^macmenu] | verified |
-| DevTools protocol (CDP) | verified | verified | verified |
-| Find in page | verified | verified | verified |
-| Zoom | verified | verified | verified [^zoomlevel] |
-| History state (`can_go_back`) | verified | verified | verified |
-| Print to PDF | verified | verified | verified |
-| User agent override | verified | verified | verified |
-| System printer dialog | verified | wired | unavailable [^linuxprint] |
-| Host/page drag-drop | verified | verified | verified |
-| Direct touch | verified | verified | verified |
-| PNG snapshot | verified | verified | verified |
-| Per-producer profile | verified | verified | verified |
-
-"verified" means observed working on that platform's hardware. "wired" means
-implemented but not yet exercised on that platform's hardware.
-
-The W8 tail now has concrete API shapes rather than prospective rows.
 `DragInput` drives an OS-originated drag into the page and `DragStarted` hands
 a page-originated payload to the host's toolkit drag loop; `TouchInput` keeps
 contact identifiers and phases intact; `request_snapshot_png` /
 `poll_snapshot_png` return an ID-correlated compositor PNG completion
 asynchronously. Welding admits at most 16 captures awaiting completion or
 polling, and rejects a further request rather than discarding an admitted
-completion; every
-producer owns a CEF `RequestContext`. Pointer and pen remain unmodelled.
-
-On macOS, a disk-backed child context becomes ready asynchronously. Create it
-with `MacosCefProducer::prepare_profile` in the native event callback, pump CEF
-outside that callback, then retry `try_new_with_prepared_profile` until it
-returns the producer. Calling CEF's pump inside winit re-enters AppKit and
-aborts the process.
+completion. Every producer owns a CEF `RequestContext`. Pointer and pen remain
+unmodelled.
 
 [^linux]: Linux needs the DMABUF buffer to carry a DRM format modifier.
-Intel/Mesa supplies an explicit one and the frame import is verified there.
-AMD/RADV hands over `DRM_FORMAT_MOD_INVALID` instead, and importing that needs
+Intel/Mesa supplies an explicit one. AMD/RADV hands over
+`DRM_FORMAT_MOD_INVALID` instead, and importing that needs
 `VK_EXT_image_drm_format_modifier` on the wgpu device. Create the unified host
 device through `welding::build_dmabuf_capable_device`; Graft adds the complete
 DMA-BUF extension set, including `VK_EXT_queue_family_foreign`.
-
-**Which row you are on decides what happens.** wgpu enables that extension from
-**30** onward and exposes it as `VULKAN_EXTERNAL_MEMORY_DMA_BUF`. Graft also
+wgpu exposes the extension as `VULKAN_EXTERNAL_MEMORY_DMA_BUF`. Graft also
 acquires CEF's image from Vulkan's foreign queue family and registers the
-resulting shader-readable state with wgpu. That complete content-preserving
-contract is available on row 30. An implicit buffer is deliberately treated as
-`DRM_FORMAT_MOD_LINEAR`, verified on RADV by dumping the whole imported texture
-rather than counting non-zero bytes, which a wrongly tiled buffer would also
-pass. Rows 28 and 29 cannot register the established state at the HAL boundary,
-so Welding refuses CEF DMABUF import there with a typed error even when the
-modifier is explicit.
+resulting shader-readable state with wgpu. An implicit buffer is deliberately
+treated as `DRM_FORMAT_MOD_LINEAR`.
 
-The popup row reads "opens" because it was measured on the AMD machine while
-that refusal was still in force: CEF offered the dropdown and reported its
-geometry (`on_popup_show`, then `on_popup_size 320x197 at 0,80`) while the
-texture import was refused. Popup import has not been re-measured since the
-`wgpu-30` path started importing, so treat that row as untested rather than as
-a known limit.
+[^zoomlevel]: `zoom` works anywhere. `zoom_level`, the getter, only reads
+truly where the host thread is CEF's UI thread, because CEF documents
+`GetZoomLevel` as UI-thread-only. `set_zoom_level`, the absolute setter, is
+wired but not yet measured by a headed receipt.
 
-[^zoomlevel]: `zoom` works everywhere. `zoom_level`, the getter, only reads
-truly where the host thread is CEF's UI thread — Linux and macOS here. CEF
-documents `GetZoomLevel` as UI-thread-only and Windows runs CEF's UI thread
-separately, so it reads 0.0 there however the page is actually zoomed.
-`set_zoom_level`, the absolute setter, is wired on all three platforms but
-not yet measured by a headed receipt on any of them; this row's grades cover
-the stepping command only.
+[^auth]: `GetAuthCredentials` is registered and the answer path is
+implemented: `NavigationEvent::AuthChallenged` plus `answer_auth` /
+`cancel_auth`, held open only when `CefSurfaceConfig::handle_auth_challenges`
+is set, and declined immediately otherwise so an unwired host fails requests
+instead of hanging them. CEF has simply never been seen to call it. A probe
+inside the handler counted zero invocations against a top-level 401 that
+Chromium itself then failed with `ERR_INVALID_AUTH_CREDENTIALS`. Proxy
+authentication is untested. Do not rely on this row.
 
-[^macmenu]: macOS reports an extra `Selection` target, because a right-click
-there selects the word under the cursor first. The event is otherwise identical
-on all three.
-
-[^auth]: `GetAuthCredentials` is registered on all three producers and the
-answer path is implemented — `NavigationEvent::AuthChallenged` plus
-`answer_auth` / `cancel_auth`, held open only when
-`CefSurfaceConfig::handle_auth_challenges` is set, and declined immediately
-otherwise so an unwired host fails requests instead of hanging them. CEF has
-simply never been seen to call it. A probe inside the handler counted **zero**
-invocations against a top-level 401 that Chromium itself then failed with
-`ERR_INVALID_AUTH_CREDENTIALS`, with and without `CEF_RUNTIME_STYLE_ALLOY`,
-while other methods on that same handler fire normally. This looks like the
-Chrome-bootstrap pattern seen elsewhere here: Chrome owns the login prompt and
-a windowless browser has none. Proxy authentication is untested — CEF reports
-`is_proxy` separately, and that path may well work. Do not rely on this row.
-
-[^linuxprint]: Windows' native dialog was observed on 2026-08-13, then
-hardware-verified on 2026-08-14: `WELD_PRINT=1` opened the CEF-owned dialog,
-the ready `Brother HL-3170CDW series Printer` queue was selected, and one W8
-probe page was submitted. Windows retained job 2 as `Complete`, with one of one
-pages printed (20,739 bytes); PrintService event 307 confirms physical output.
-Linux CEF provides no native printer dialog. It requires an
+[^linuxprint]: Linux CEF provides no native printer dialog. It requires an
 embedder-owned `CefPrintHandler` to supply both the dialog and spooler, so
-`print()` returns an explained unsupported error there. `welding` does not
-silently select a default printer or invoke `lp`.
+`print()` returns an explained unsupported error. `welding` does not silently
+select a default printer or invoke `lp`.
 
-[^dl]: CEF silently discards a download whose destination has forward
-slashes: every byte arrives, `is_complete` stays false, `full_path` stays
-empty, and no file is written. `welding` normalises to native separators
-so a host configuring `C:/downloads` is not quietly broken. macOS and Linux
-have not been re-measured on 151.
+[^devtools]: On CEF 151 and later, opening DevTools for a windowless browser
+crashes the host process (segmentation fault, exit 139). The producer refuses
+the native window and reports it unsupported; the DevTools protocol remains
+supported for host-owned inspector UIs.
 
-[^devtools]: **On CEF 151, opening DevTools for a windowless browser crashes
-the host process on Windows and Linux too.** Measured 2026-08-17 by the parity
-battery, on all three platforms, and it reproduces every run:
-
-| platform | CEF 148 | CEF 151 |
-| --- | --- | --- |
-| Windows | opened a real DevTools window | `Failed to create shared context for virtualization`, then `FATAL: GPU process isn't usable. Goodbye.`, exit 3 |
-| Linux | no crash, no window seen | segmentation fault, core dumped, exit 139 |
-| macOS | crashed CEF, so the call is refused | unchanged, and the refusal is why this platform survives |
-
-The macOS refusal was written against 148 and looked over-conservative. Three
-Chromium majors later the same class of fatal failure was measured on Windows
-and Linux. All producers now refuse the native window and report it unsupported;
-the working DevTools protocol remains supported for host-owned inspector UIs.
-
-The original macOS finding, unchanged: opening DevTools for a windowless
-browser crashed CEF 148 from inside the framework (`EXC_BAD_ACCESS` at
-null+0x150, on the host thread), with a NULL `CefWindowInfo`, with a
-bounds-only one, and with every by-ref argument supplied non-null including
-`inspect_element_at`. Rather
-than terminate its embedder, the macOS producer refuses the call. Windows and
-Linux now do the same. `probe()` reports the native window unsupported on all
-three so a host can grey the button out.
-
-[^linuxcrash]: A renderer crash on Linux does not reach the host. Chromium logs
+[^linuxcrash]: A renderer crash does not reach the host. Chromium logs
 `Intentionally crashing` and then `Failed to send GetTerminationStatus request
 to zygote`, and `OnRenderProcessTerminated` never fires, so `welding` has
-nothing to report. The handler is registered identically on all three
-platforms and fires on the other two, so this is Chromium's behaviour on Linux
-rather than missing wiring; `--no-zygote` does not change it. Recovery itself
-is untestable there until the event arrives.
+nothing to report. `--no-zygote` does not change it.
 
-[^macpopup]: Split by macOS generation, both sides verified the same day with
-the identical scripted click. On macOS 15.7 (Intel) Chromium uses a native
-menu for `<select>` and `OnPopupShow` never fires; on macOS 26.5 (Apple
-Silicon M4) the same click delivers the popup through OSR and the surface
-imports with real pixels. Treat dropdowns as version-dependent, and keep the
-DOM fallback for hosts that must run on older macOS.
+The CEF runtime is explicit about its security posture: pass
+`CefSandboxMode::UnsandboxedTrustedContent` to the subprocess entry point and
+to `CefRuntimeConfig::new` to disable Chromium's process sandbox. That mode is
+for trusted-content embedding, not arbitrary untrusted browsing.
 
 ## Checking it yourself
 
-The three demos take the same environment knobs, so one battery runs on all
-three platforms and the results are comparable. Input is scripted because a
-machine nobody is sitting at cannot click:
+`demo-weld-linux` takes environment knobs so a battery can run unattended.
+Input is scripted because a machine nobody is sitting at cannot click:
 
 ```sh
 export WELD_URL=file:///path/to/testing/weld_input_probe.html
@@ -330,7 +116,6 @@ export WELD_COOKIE_URL=https://example.com/
 export WELD_SNAPSHOT=/tmp/page.png # private CDP screenshot helper
 export WELD_CACHE_ROOT=/tmp/weld-cache
 export WELD_PROFILE=/tmp/weld-cache/person-a
-export WELD_PRINT=1                 # opens the native dialog where supported
 export WELD_TIMEOUT_SECS=45          # gracefully end a scripted battery
 export WELD_SWITCHES=disable-popup-blocking,lang=en-GB
 export WELD_SKIP_CASES="popup"       # explicit documented platform skips
@@ -341,7 +126,7 @@ Create the root or the profile's parent, but leave the final profile directory
 absent. CEF creates that directory itself; pre-creating it makes Chrome reject
 the named profile and fall back to `Default`.
 
-The Linux demo always adds `no-first-run` and `no-default-browser-check`, so a
+The demo always adds `no-first-run` and `no-default-browser-check`, so a
 fresh CEF profile cannot block inside `CefInitialize` before the demo timeout
 starts. `WELD_SWITCHES` appends host-specific switches to those defaults.
 
@@ -493,7 +278,7 @@ permission stays granted across runs sharing a `cache_path`.
 
 Downloads are refused unless the host says where they may land. CEF asks for a
 destination inside a callback it cancels the download without an answer to, and
-on Linux and macOS that callback runs on the thread a host reply would have to
+that callback runs on the thread a host reply would have to
 come back on — so the directory is policy, and the steering happens afterwards:
 
 ```rust,ignore
@@ -527,7 +312,7 @@ producer.ime_commit_text("weldime")?;               // committed
 ```
 
 Cookies and script results are request-then-event, because CEF answers both
-asynchronously and on Linux and macOS the calling thread *is* CEF's UI thread,
+asynchronously and the calling thread *is* CEF's UI thread,
 so blocking would wait on the loop carrying the answer:
 
 ```rust,ignore
@@ -592,14 +377,13 @@ let caps = producer.capabilities();
 
 ## CEF foibles
 
-Three constraints govern every use of this crate.
+Four constraints govern every use of this crate.
 
 ### 1. The subprocess tax
 
-CEF runs its renderer, GPU and utility work in separate processes. On Windows
-and Linux it starts them by re-executing your binary, so
-`CefRuntime::execute_process_from` must be the first thing in `main`, before
-winit, wgpu, or any thread pool:
+CEF runs its renderer, GPU and utility work in separate processes. It starts
+them by re-executing your binary, so `CefRuntime::execute_process_from` must be
+the first thing in `main`, before winit, wgpu, or any thread pool:
 
 ```rust,no_run
 fn main() {
@@ -615,33 +399,20 @@ fn main() {
 }
 ```
 
-macOS is different: it launches separate helper executables from inside the
-`.app` bundle instead. Those helpers must call
+A separate helper executable must call
 `CefRuntime::try_run_subprocess(args, sandbox)`, not `cef_execute_process`
 directly, or the renderer comes up with no handlers and anything needing it
-(script results) never answers. In sandboxed mode this entry point also loads,
-initializes, retains, and destroys the framework's `libcef_sandbox.dylib`
-context. See `demo-weld-mac` for a working bundle, helper, and bundler.
+(script results) never answers.
 
 ### 2. Sandbox policy
 
 Sandbox policy is explicit and has no default. Pass the same local value to
 the subprocess entry point and `CefRuntimeConfig::new`.
 
-`CefSandboxMode::Sandboxed` sets `CefSettings.no_sandbox = 0`. Linux then uses
-CEF's native Chromium sandbox selection. macOS additionally initializes
-`libcef_sandbox.dylib` in every helper through
-`CefRuntime::try_run_subprocess`. Both require platform packaging and headed
-hardware proof before an application treats the sandbox as part of its
-security boundary.
-
-Windows CEF 151 uses a different shape: `bootstrap.exe` creates the sandbox
-context and calls an exported `RunWinMain` entry point in the application's
-client DLL. That entry point borrows the supplied instance and context with
-`CefWindowsSandboxContext::from_raw`, then calls its `execute_process` and
-`initialize` methods. `CefRuntime::execute_process_from` cannot manufacture
-the context and therefore rejects `Sandboxed` on Windows. See
-`demo-weld-win/src/lib.rs` and its bundler for the complete packaging shape.
+`CefSandboxMode::Sandboxed` sets `CefSettings.no_sandbox = 0`, and CEF uses its
+native Chromium sandbox selection. It needs packaging that fits the chosen
+sandbox and headed hardware proof before an application treats it as part of
+its security boundary.
 
 `CefSandboxMode::UnsandboxedTrustedContent` passes null `sandbox_info` and sets
 `CefSettings.no_sandbox = 1`. It is intended only for trusted content and
@@ -651,16 +422,13 @@ demos, not arbitrary web content.
 
 The resource `OnAcceleratedPaint` hands over is callback-scoped. `welding`
 copies or retains it inside the callback and only ever exposes an owned
-resource: a D3D11 copy into a weld-owned shared texture on Windows, a
-`CFRetain`ed `IOSurface` on macOS, `dup(2)`ed plane fds on Linux. Never hold
-CEF's own handle past the callback.
+resource: `dup(2)`ed plane fds. Never hold CEF's own handle past the callback.
 
 ### 4. Distribution
 
-CEF is not a system library. `libcef.dll` / `libcef.so` / `Chromium Embedded
-Framework.framework` ships with your application, and its path goes to
-`CefRuntimeConfig`. Under the `cef-runtime` feature the `cef` / `cef-dll-sys`
-crates download and link it at build time.
+CEF is not a system library. `libcef.so` ships with your application, and its
+path goes to `CefRuntimeConfig`. Under the `cef-runtime` feature the `cef` /
+`cef-dll-sys` crates download and link it at build time.
 
 ## Features
 

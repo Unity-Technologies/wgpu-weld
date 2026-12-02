@@ -27,8 +27,8 @@ pub(crate) fn create(
 }
 
 /// Build one context and optionally receive CEF's asynchronous initialization
-/// callback. macOS uses the callback to defer browser creation until its host
-/// event loop has finished bringing a persistent child profile online.
+/// callback, which lets a host defer browser creation until a persistent child
+/// profile is online.
 pub(crate) fn create_with_handler(
     runtime: &CefRuntime,
     config: &CefSurfaceConfig,

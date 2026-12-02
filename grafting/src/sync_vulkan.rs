@@ -120,11 +120,6 @@ impl InteropSynchronizer for VulkanSemaphoreSynchronizer {
                                     .into(),
                             )
                         })?,
-                    _ => {
-                        return Err(InteropError::Vulkan(
-                            "ExplicitExternalSemaphore requires a VulkanExternalImage frame".into(),
-                        ));
-                    }
                 };
                 // The frame is borrowed by the synchronizer, so import a
                 // duplicate. Vulkan consumes the duplicate only after a
@@ -168,7 +163,7 @@ impl InteropSynchronizer for VulkanSemaphoreSynchronizer {
                         .map_err(|err| InteropError::Vulkan(format!("queue_submit: {}", err)))?;
                 }
                 Ok(())
-            }
+            },
             SyncMechanism::None | SyncMechanism::ImplicitGlFlush => Ok(()),
             other => Err(InteropError::UnsupportedSynchronization(other)),
         }

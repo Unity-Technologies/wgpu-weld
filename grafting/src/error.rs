@@ -17,7 +17,7 @@ pub enum UnsupportedReason {
     /// No wgpu backend could be detected on the host device.
     HostBackendUnavailable,
     /// The frame type requires a different wgpu backend than the host is using
-    /// (e.g. `VulkanExternalImage` on a Metal device).
+    /// (e.g. `VulkanExternalImage` on a non-Vulkan device).
     HostBackendMismatch,
     /// A native frame variant (e.g. `VulkanExternalImage`) is defined in the
     /// API but the corresponding import logic is not yet implemented.
@@ -62,31 +62,11 @@ pub enum InteropError {
     #[error("unsupported synchronization mechanism: {0:?}")]
     UnsupportedSynchronization(SyncMechanism),
 
-    /// A diagnostic GPU completion wait failed or timed out.
+    /// A GPU completion wait failed or timed out.
     #[error("normalization submission did not complete: {0}")]
     NormalizationCompletion(#[source] crate::wgpu::PollError),
-
-    /// A surfman-level error occurred while preparing the frame.
-    #[error("surfman interop failed: {0}")]
-    Surfman(String),
 
     /// A Vulkan API call failed during import.
     #[error("vulkan interop failed: {0}")]
     Vulkan(String),
-
-    /// A Metal API call failed during import.
-    #[error("metal interop failed: {0}")]
-    Metal(String),
-
-    /// A GL API call failed during import.
-    #[error("OpenGL interop failed: {0}")]
-    OpenGl(String),
-
-    /// A D3D12 or DXGI API call failed during import.
-    #[error("D3D12 interop failed: {0}")]
-    Dx12(String),
-
-    /// An ANGLE EGL API call failed during D3D11 share-handle import.
-    #[error("ANGLE EGL interop failed: {0}")]
-    Angle(String),
 }

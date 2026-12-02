@@ -50,9 +50,7 @@ impl PendingScripts {
         Ok(())
     }
 
-    /// Retract a request when a platform reports synchronous send refusal.
-    /// Windows' cef-rs binding exposes this send as unit, while Linux and
-    /// macOS preserve CEF's integer acceptance result.
+    /// Retract a request when CEF reports synchronous send refusal.
     #[allow(dead_code)]
     pub(crate) fn abort(&self, id: WebRequestId) {
         let mut ids = self.ids.lock().unwrap();
