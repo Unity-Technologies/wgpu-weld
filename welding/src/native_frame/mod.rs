@@ -208,6 +208,12 @@ impl DmaBufImage {
         &self.planes
     }
 
+    /// The owned descriptor table that [`DmaBufPlane::buffer_index`] points
+    /// into. Lets a host pass the image to another process without importing it.
+    pub fn buffers(&self) -> &[std::os::fd::OwnedFd] {
+        &self.buffers
+    }
+
     pub fn size(&self) -> PhysicalSize<u32> {
         self.size
     }
